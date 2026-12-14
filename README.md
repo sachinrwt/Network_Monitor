@@ -116,12 +116,12 @@ Create a `.env` file in the project root (never commit `.env` — it is excluded
 
 ```env
 # Official UniFi Integration API (Phases 1-4)
-UNIFI_HOST=https://172.17.30.1
+UNIFI_HOST=UNIFI_HOST ADDRESS
 UNIFI_API_KEY=<your-integration-api-key>
 UNIFI_VERIFY_TLS=false
 
 # Local Controller Session API (Phases 5-11: inventory, v2 flows, firewall)
-UNIFI_LOCAL_BASE_URL=https://172.17.30.1
+UNIFI_LOCAL_BASE_URL=UNIFI_HOST ADDRESS
 UNIFI_LOCAL_SITE=default
 UNIFI_LOCAL_USER=monitor
 UNIFI_LOCAL_PASS=<your-local-readonly-password>
