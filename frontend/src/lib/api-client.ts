@@ -1,0 +1,1466 @@
+import type { ApiResponse, TimeRangePreset } from "@/types/api";
+import type {
+  AdminOverviewResponse,
+  AlertItem,
+  AlertRuleRow,
+  ApplicationTrafficRow,
+  CategoryTrafficRow,
+  CollectionRunRecord,
+  CollectorHealth,
+  ConversationRecord,
+  DashboardTopAppsResponse,
+  DashboardTopClientsResponse,
+  DeviceHistoryPoint,
+  DeviceStatusTransition,
+  DeviceUplinkTrafficRow,
+  DnsTlsMetadataResponse,
+  FlowDiagnosticsResponse,
+  GeneratedReportResponse,
+  HistoryOverviewResponse,
+  HistoryRange,
+  InventoryChangeRow,
+  InventoryClientRow,
+  InventoryDeviceRow,
+  InventoryDiagnosticsResponse,
+  InventoryNetworkRow,
+  InventorySummaryResponse,
+  LldpNeighborRow,
+  NetworkClient,
+  NetworkVlan,
+  OverviewSummary,
+  OverviewTopUsageResponse,
+  OverviewTopUsageUserDetailResponse,
+  PerformanceDiagnosticsResponse,
+  PromoteDomainRuleResponse,
+  ProtocolBreakdownResponse,
+  UnknownTrafficFlowsResponse,
+  UnknownTrafficSummaryResponse,
+  WebsiteClientsResponse,
+  WebsiteDetailResponse,
+  WebsitesListResponse,
+  WebsitesSummaryResponse,
+  ClientWebsitesResponse,
+  DomainVisibilityDiagnosticsResponse,
+  SecurityPostureResponse,
+  SiteInfo,
+  SwitchPortRow,
+  SystemLogEventRow,
+  ThroughputPoint,
+  TopTalkerRow,
+  TopologyResponse,
+  TrafficDiagnosticsResponse,
+  TrafficFlowRow,
+  TrafficInvestigationResponse,
+  TrafficOverviewResponse,
+  UniFiDevice,
+  ValidationReport,
+} from "@/types/network";
+import type {
+  CaptureCapabilitiesResponse,
+  CaptureSessionRow,
+  PacketAuditEventRow,
+  PacketDetail,
+  PacketSummary,
+} from "@/types/packet";
+import {
+  buildMeta,
+  getMockAdminOverview,
+  getMockCaptureCapabilities,
+  getMockCollectorHealth,
+  getMockDashboardTopApps,
+  getMockDashboardTopClients,
+  getMockDeviceHistory,
+  getMockDnsTlsMetadata,
+  getMockFlowDiagnostics,
+  getMockHistoryOverview,
+  getMockInventoryDiagnostics,
+  getMockInventorySummary,
+  getMockOverview,
+  getMockOverviewTopUsage,
+  getMockOverviewTopUsageUserDetail,
+  getMockPacketDetail,
+  getMockPerformanceDiagnostics,
+  getMockWebsitesSummary,
+  getMockWebsitesList,
+  getMockWebsiteDetail,
+  getMockClientWebsites,
+  getMockUnknownTrafficSummary,
+  getMockUnknownTrafficFlows,
+  getMockDomainVisibilityDiagnostics,
+  getMockProtocolBreakdown,
+  getMockReport,
+  getMockSecurityPosture,
+  getMockTimeseries,
+  getMockTrafficDiagnostics,
+  getMockTrafficInvestigation,
+  getMockTrafficOverview,
+  getMockValidation,
+  MOCK_ALERT_RULES,
+  MOCK_ALERTS,
+  MOCK_CAPTURE_SESSIONS,
+  MOCK_CLIENTS,
+  MOCK_CONVERSATIONS,
+  MOCK_DEVICES,
+  MOCK_INVENTORY_CHANGES,
+  MOCK_INVENTORY_CLIENTS,
+  MOCK_INVENTORY_DEVICES,
+  MOCK_INVENTORY_NETWORKS,
+  MOCK_INVENTORY_PORTS,
+  MOCK_PACKET_AUDIT,
+  MOCK_PACKETS,
+  MOCK_SITES,
+  MOCK_SYSLOG_EVENTS,
+  MOCK_TOPOLOGY,
+  MOCK_TRAFFIC_FLOWS,
+  MOCK_VLANS,
+} from "./mock-data";
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
+const USE_MOCKS = (import.meta.env.VITE_USE_MOCKS ?? "true") !== "false";
+
+let currentAuthHeaders: { role: string; actor: string } = {
+  role: "investigator",
+  actor: "netops@hospital.local",
+};
+
+export function setClientAuthHeaders(role: string, actor: string) {
+  currentAuthHeaders = { role, actor };
+}
+
+async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "X-User-Role": currentAuthHeaders.role,
+      "X-Actor-Name": currentAuthHeaders.actor,
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody?.error) detail = errBody.error;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(`API ${res.status}: ${detail}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const apiClient = {
+  async getSites(): Promise<ApiResponse<SiteInfo[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_SITES, meta: buildMeta("unifi_poller", "1h") };
+    }
+    return fetchJson<ApiResponse<SiteInfo[]>>("/networks/sites");
+  },
+
+  async getOverview(range: TimeRangePreset, siteId: string): Promise<ApiResponse<OverviewSummary>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockOverview(siteId),
+        meta: buildMeta("unifi_poller + zeek", range),
+      };
+    }
+    const qs = new URLSearchParams({ range, site_id: siteId });
+    return fetchJson<ApiResponse<OverviewSummary>>(`/overview?${qs.toString()}`);
+  },
+
+  async getTimeseries(
+    range: TimeRangePreset,
+    siteId: string
+  ): Promise<ApiResponse<ThroughputPoint[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockTimeseries(range, siteId),
+        meta: buildMeta("influxdb", range),
+      };
+    }
+    const qs = new URLSearchParams({ range, site_id: siteId });
+    return fetchJson<ApiResponse<ThroughputPoint[]>>(`/metrics/timeseries?${qs.toString()}`);
+  },
+
+  async getDevices(siteId: string): Promise<ApiResponse<UniFiDevice[]>> {
+    if (USE_MOCKS) {
+      const filtered = MOCK_DEVICES.filter((d) => siteId === "all" || d.site_id === siteId);
+      return { data: filtered, meta: buildMeta("unifi_poller", "1h") };
+    }
+    const qs = new URLSearchParams({ site_id: siteId });
+    return fetchJson<ApiResponse<UniFiDevice[]>>(`/devices?${qs.toString()}`);
+  },
+
+  async getClients(siteId: string): Promise<ApiResponse<NetworkClient[]>> {
+    if (USE_MOCKS) {
+      const filtered = MOCK_CLIENTS.filter((c) => siteId === "all" || c.site_id === siteId);
+      return { data: filtered, meta: buildMeta("unifi_poller", "1h") };
+    }
+    const qs = new URLSearchParams({ site_id: siteId });
+    return fetchJson<ApiResponse<NetworkClient[]>>(`/clients?${qs.toString()}`);
+  },
+
+  async getVlans(siteId: string): Promise<ApiResponse<NetworkVlan[]>> {
+    if (USE_MOCKS) {
+      const filtered = MOCK_VLANS.filter((v) => siteId === "all" || v.site_id === siteId);
+      return { data: filtered, meta: buildMeta("unifi_poller", "1h") };
+    }
+    const qs = new URLSearchParams({ site_id: siteId });
+    return fetchJson<ApiResponse<NetworkVlan[]>>(`/networks?${qs.toString()}`);
+  },
+
+  async getConversations(
+    siteId: string,
+    range: TimeRangePreset
+  ): Promise<ApiResponse<ConversationRecord[]>> {
+    if (USE_MOCKS) {
+      const filtered = MOCK_CONVERSATIONS.filter((c) => siteId === "all" || c.site_id === siteId);
+      return { data: filtered, meta: buildMeta("zeek", range) };
+    }
+    const qs = new URLSearchParams({ site_id: siteId, range });
+    return fetchJson<ApiResponse<ConversationRecord[]>>(`/conversations?${qs.toString()}`);
+  },
+
+  async getAlerts(): Promise<ApiResponse<AlertItem[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_ALERTS, meta: buildMeta("alert_engine", "24h") };
+    }
+    return fetchJson<ApiResponse<AlertItem[]>>("/alerts");
+  },
+
+  async getPackets(displayFilter: string): Promise<ApiResponse<PacketSummary[]>> {
+    if (USE_MOCKS) {
+      const q = displayFilter.trim().toLowerCase();
+      const filtered = !q
+        ? MOCK_PACKETS
+        : MOCK_PACKETS.filter(
+            (p) =>
+              (p.src ?? "").toLowerCase().includes(q) ||
+              (p.dst ?? "").toLowerCase().includes(q) ||
+              p.protocol.toLowerCase().includes(q) ||
+              p.info.toLowerCase().includes(q)
+          );
+      return { data: filtered, meta: buildMeta("dumpcap_sensor", "live") };
+    }
+    const qs = new URLSearchParams({ filter: displayFilter });
+    return fetchJson<ApiResponse<PacketSummary[]>>(`/captures/packets?${qs.toString()}`);
+  },
+
+  async getPacketDetail(packetId: string, canViewPayload: boolean): Promise<PacketDetail> {
+    if (USE_MOCKS) {
+      return getMockPacketDetail(packetId, canViewPayload);
+    }
+    return fetchJson<PacketDetail>(`/captures/packets/${encodeURIComponent(packetId)}`);
+  },
+
+  async getValidation(siteId: string): Promise<ApiResponse<ValidationReport>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockValidation(siteId),
+        meta: buildMeta("unifi_integration_v1", "1h"),
+      };
+    }
+    const qs = new URLSearchParams({ site_id: siteId });
+    return fetchJson<ApiResponse<ValidationReport>>(`/diagnostics/validation?${qs.toString()}`);
+  },
+
+  async getHistoryOverview(
+    range: HistoryRange,
+    siteId: string,
+    deviceId?: string
+  ): Promise<ApiResponse<HistoryOverviewResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockHistoryOverview(range, siteId),
+        meta: buildMeta("sqlite_history", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    if (deviceId) qs.set("deviceId", deviceId);
+    return fetchJson<ApiResponse<HistoryOverviewResponse>>(`/history/overview?${qs.toString()}`);
+  },
+
+  async getDeviceHistory(
+    range: HistoryRange,
+    siteId: string,
+    deviceId?: string
+  ): Promise<ApiResponse<{ points: DeviceHistoryPoint[]; devices: UniFiDevice[] }>> {
+    if (USE_MOCKS) {
+      const mock = getMockDeviceHistory(siteId, deviceId);
+      return {
+        data: { points: mock.points, devices: mock.devices },
+        meta: buildMeta("sqlite_history", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    if (deviceId) qs.set("deviceId", deviceId);
+    return fetchJson<ApiResponse<{ points: DeviceHistoryPoint[]; devices: UniFiDevice[] }>>(
+      `/history/devices?${qs.toString()}`
+    );
+  },
+
+  async getDeviceStatusHistory(
+    range: HistoryRange,
+    siteId: string,
+    deviceId?: string
+  ): Promise<ApiResponse<DeviceStatusTransition[]>> {
+    if (USE_MOCKS) {
+      const mock = getMockDeviceHistory(siteId, deviceId);
+      return {
+        data: mock.transitions,
+        meta: buildMeta("sqlite_history", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    if (deviceId) qs.set("deviceId", deviceId);
+    return fetchJson<ApiResponse<DeviceStatusTransition[]>>(
+      `/history/device-status?${qs.toString()}`
+    );
+  },
+
+  async getCollectorHealth(): Promise<ApiResponse<CollectorHealth>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockCollectorHealth().health,
+        meta: buildMeta("collector_scheduler", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<CollectorHealth>>("/diagnostics/collector");
+  },
+
+  async getCollectionHistory(limit = 50): Promise<ApiResponse<CollectionRunRecord[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockCollectorHealth().runs,
+        meta: buildMeta("sqlite_history", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<CollectionRunRecord[]>>(
+      `/diagnostics/collection-history?limit=${limit}`
+    );
+  },
+
+  async getTrafficOverview(
+    range: HistoryRange,
+    siteId: string
+  ): Promise<ApiResponse<TrafficOverviewResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockTrafficOverview(range, siteId),
+        meta: buildMeta("sqlite_history", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    return fetchJson<ApiResponse<TrafficOverviewResponse>>(`/traffic/overview?${qs.toString()}`);
+  },
+
+  async getTopTalkers(
+    range: HistoryRange,
+    siteId: string,
+    direction: "both" | "rx" | "tx"
+  ): Promise<
+    ApiResponse<{
+      clients: TopTalkerRow[];
+      ap_uplinks: DeviceUplinkTrafficRow[];
+      client_traffic_available: boolean;
+      reason: string | null;
+    }>
+  > {
+    if (USE_MOCKS) {
+      const ov = getMockTrafficOverview(range, siteId);
+      return {
+        data: {
+          clients: [],
+          ap_uplinks: ov.ap_uplinks,
+          client_traffic_available: false,
+          reason: "Not available through current Official Integration API.",
+        },
+        meta: buildMeta("not_collected", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId, direction });
+    return fetchJson(`/traffic/top-talkers?${qs.toString()}`);
+  },
+
+  async getApplicationTraffic(
+    range: HistoryRange,
+    siteId: string,
+    search = ""
+  ): Promise<
+    ApiResponse<{
+      applications: ApplicationTrafficRow[];
+      categories: CategoryTrafficRow[];
+      websites?: Array<{
+        domain: string;
+        app_name: string | null;
+        category_name: string | null;
+        rx_bytes: number;
+        tx_bytes: number;
+        total_bytes: number;
+        client_count: number;
+        flow_count: number;
+      }>;
+      custom_apps?: Array<{
+        rule_id: number;
+        domain_pattern: string;
+        app_id: number;
+        app_name: string;
+        category_id: number;
+        category_name: string;
+        enabled: number;
+      }>;
+      usage_available: boolean;
+      reason: string | null;
+      catalog: {
+        category_count: number;
+        application_count: number;
+        categories: Array<{ id: number; name: string; synced_at: string }>;
+        applications: Array<{ id: number; name: string; synced_at: string }>;
+      };
+    }>
+  > {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          applications: [],
+          categories: [],
+          websites: [],
+          custom_apps: [
+            {
+              rule_id: 1,
+              domain_pattern: "sceh.eyesmartemr.in",
+              app_id: 9001,
+              app_name: "EyeSmart EMR (sceh.eyesmartemr.in)",
+              category_id: 900,
+              category_name: "Healthcare / Clinical",
+              enabled: 1,
+            },
+          ],
+          usage_available: false,
+          reason:
+            "DPI usage counters (stat/sitedpi, stat/stadpi) are not available through the Official Integration API.",
+          catalog: {
+            category_count: 2,
+            application_count: 2,
+            categories: [
+              { id: 4, name: "Media streaming services", synced_at: new Date().toISOString() },
+              { id: 6, name: "VoIP services", synced_at: new Date().toISOString() },
+            ],
+            applications: [
+              { id: 100, name: "YouTube", synced_at: new Date().toISOString() },
+              { id: 101, name: "Microsoft Teams", synced_at: new Date().toISOString() },
+            ],
+          },
+        },
+        meta: buildMeta("not_collected", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId, search });
+    return fetchJson(`/traffic/applications?${qs.toString()}`);
+  },
+
+  async createCustomAppRule(payload: {
+    domain_pattern: string;
+    app_name: string;
+    category_name: string;
+  }): Promise<ApiResponse<Record<string, unknown>>> {
+    if (USE_MOCKS) {
+      return { data: { updated_flows: 0 }, meta: buildMeta("custom_application_rules", "1h") };
+    }
+    return fetchJson("/traffic/custom-apps", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getClientTrafficDetail(
+    clientId: string,
+    range: HistoryRange,
+    siteId: string
+  ): Promise<
+    ApiResponse<{
+      client: {
+        id: string;
+        hostname: string;
+        ip: string | null;
+        mac: string | null;
+        connection_type: string;
+        vlan_id?: number | null;
+        network_name?: string | null;
+        associated_device?: string | null;
+      } | null;
+      series: Array<{
+        timestamp: string;
+        rx_bytes: number | null;
+        tx_bytes: number | null;
+        rx_delta_bytes: number | null;
+        tx_delta_bytes: number | null;
+        counter_reset: number;
+      }>;
+      flow_series?: Array<{
+        timestamp: string;
+        rx_delta_bytes: number;
+        tx_delta_bytes: number;
+        flow_count: number;
+      }>;
+      applications: ApplicationTrafficRow[];
+      categories?: CategoryTrafficRow[];
+      recent_flows?: TrafficFlowRow[];
+      summary?: {
+        has_counter_deltas: boolean;
+        counter_samples: number;
+        counter_rx_bytes: number | null;
+        counter_tx_bytes: number | null;
+        counter_resets: number;
+        flow_rx_bytes: number;
+        flow_tx_bytes: number;
+        flow_count: number;
+      };
+      available: boolean;
+      reason: string | null;
+      clients_list: Array<{ id: string; hostname: string; ip: string | null }>;
+    }>
+  > {
+    if (USE_MOCKS) {
+      if (siteId === "branch-west") {
+        return {
+          data: {
+            client: {
+              id: clientId,
+              hostname: "pacs-archive-01",
+              ip: "10.10.20.14",
+              mac: "00:1b:21:aa:44:10",
+              connection_type: "wired",
+            },
+            series: [],
+            flow_series: [],
+            applications: [],
+            categories: [],
+            recent_flows: [],
+            available: false,
+            reason: "Per-client byte counters and DPI usage are not collected for this site.",
+            clients_list: [{ id: "cli-01", hostname: "pacs-archive-01", ip: "10.10.20.14" }],
+          },
+          meta: buildMeta("not_collected", range === "30d" ? "7d" : range),
+        };
+      }
+      const now = Date.now();
+      return {
+        data: {
+          client: {
+            id: clientId === "first" ? "00:1b:21:aa:44:10" : clientId,
+            hostname: "pacs-archive-01",
+            ip: "10.10.20.14",
+            mac: "00:1b:21:aa:44:10",
+            connection_type: "wired",
+            vlan_id: 20,
+            network_name: "Clinical-Imaging",
+            associated_device: "Core-USW-Pro-48-PoE",
+          },
+          series: [
+            {
+              timestamp: new Date(now - 120_000).toISOString(),
+              rx_bytes: 5_000_000,
+              tx_bytes: 1_000_000,
+              rx_delta_bytes: 250_000,
+              tx_delta_bytes: 50_000,
+              counter_reset: 0,
+            },
+            {
+              timestamp: new Date(now - 60_000).toISOString(),
+              rx_bytes: 5_420_000,
+              tx_bytes: 1_120_000,
+              rx_delta_bytes: 420_000,
+              tx_delta_bytes: 120_000,
+              counter_reset: 0,
+            },
+          ],
+          flow_series: [
+            {
+              timestamp: new Date(now - 60_000).toISOString(),
+              rx_delta_bytes: 390_000,
+              tx_delta_bytes: 95_000,
+              flow_count: 14,
+            },
+          ],
+          applications: [
+            {
+              app_id: 195,
+              app_name: "Google Services",
+              category_name: "Web / Cloud",
+              rx_bytes: 400_000,
+              tx_bytes: 90_000,
+              total_bytes: 490_000,
+              client_count: 1,
+              flow_count: 12,
+              share_pct: 80.0,
+            },
+          ],
+          categories: [
+            { category_id: 20, category_name: "Web / Cloud", rx_bytes: 400_000, tx_bytes: 90_000, total_bytes: 490_000 },
+          ],
+          recent_flows: MOCK_TRAFFIC_FLOWS,
+          summary: {
+            has_counter_deltas: true,
+            counter_samples: 2,
+            counter_rx_bytes: 670_000,
+            counter_tx_bytes: 170_000,
+            counter_resets: 0,
+            flow_rx_bytes: 390_000,
+            flow_tx_bytes: 95_000,
+            flow_count: 14,
+          },
+          available: true,
+          reason: null,
+          clients_list: [{ id: "00:1b:21:aa:44:10", hostname: "pacs-archive-01", ip: "10.10.20.14" }],
+        },
+        meta: buildMeta("v2_clients_active_counters + unifi_v2_traffic_flows", range === "30d" ? "7d" : range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    return fetchJson(`/traffic/clients/${encodeURIComponent(clientId)}?${qs.toString()}`);
+  },
+
+  async getTrafficDiagnostics(
+    siteId: string
+  ): Promise<ApiResponse<TrafficDiagnosticsResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockTrafficDiagnostics(siteId),
+        meta: buildMeta("unifi_integration_v1", "1h"),
+      };
+    }
+    const qs = new URLSearchParams({ siteId });
+    return fetchJson<ApiResponse<TrafficDiagnosticsResponse>>(
+      `/diagnostics/traffic?${qs.toString()}`
+    );
+  },
+
+  // ---- Phase 5 Inventory APIs ----
+
+  async getInventorySummary(site = "all"): Promise<ApiResponse<InventorySummaryResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockInventorySummary(), meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson(`/inventory/summary?site=${encodeURIComponent(site)}`);
+  },
+
+  async getInventoryDevices(filters: {
+    site?: string;
+    role?: string;
+    online?: string;
+    vlan?: string;
+  } = {}): Promise<ApiResponse<InventoryDeviceRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_INVENTORY_DEVICES, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    const qs = new URLSearchParams();
+    if (filters.site) qs.set("site", filters.site);
+    if (filters.role) qs.set("role", filters.role);
+    if (filters.online) qs.set("online", filters.online);
+    if (filters.vlan) qs.set("vlan", filters.vlan);
+    return fetchJson(`/inventory/devices?${qs.toString()}`);
+  },
+
+  async getInventoryDeviceDetail(deviceId: string): Promise<
+    ApiResponse<{
+      device: InventoryDeviceRow;
+      uplink: Record<string, unknown> | null;
+      ports: SwitchPortRow[];
+      neighbors: LldpNeighborRow[];
+      clients: InventoryClientRow[];
+      lifecycle: Array<{
+        time: string;
+        source: string;
+        event: string;
+        field: string | null;
+        old_value: string | null;
+        new_value: string | null;
+      }>;
+    }>
+  > {
+    if (USE_MOCKS) {
+      const dev = MOCK_INVENTORY_DEVICES.find((d) => d.device_id === deviceId) ?? MOCK_INVENTORY_DEVICES[0];
+      return {
+        data: {
+          device: dev,
+          uplink: dev.upstream_device ? { upstream_device: dev.upstream_device, upstream_port: dev.upstream_port, uplink_type: dev.uplink_type, uplink_speed_mbps: dev.uplink_speed_mbps } : null,
+          ports: MOCK_INVENTORY_PORTS.filter((p) => p.device_id === dev.device_id),
+          neighbors: [],
+          clients: MOCK_INVENTORY_CLIENTS,
+          lifecycle: [{ time: new Date().toISOString(), source: "change_log", event: "created", field: null, old_value: null, new_value: dev.name }],
+        },
+        meta: buildMeta("unifi_local_controller", "1h"),
+      };
+    }
+    return fetchJson(`/inventory/devices/${encodeURIComponent(deviceId)}`);
+  },
+
+  async getInventoryNetworks(site = "all"): Promise<ApiResponse<InventoryNetworkRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_INVENTORY_NETWORKS, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson(`/inventory/networks?site=${encodeURIComponent(site)}`);
+  },
+
+  async getInventoryVlans(site = "all"): Promise<ApiResponse<InventoryNetworkRow[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: MOCK_INVENTORY_NETWORKS.filter((n) => n.vlan_id !== null),
+        meta: buildMeta("unifi_local_controller", "1h"),
+      };
+    }
+    return fetchJson(`/inventory/vlans?site=${encodeURIComponent(site)}`);
+  },
+
+  async getInventoryTopology(site = "all"): Promise<ApiResponse<TopologyResponse>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_TOPOLOGY, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson(`/inventory/topology?site=${encodeURIComponent(site)}`);
+  },
+
+  async getInventoryClients(filters: {
+    site?: string;
+    vlan?: string;
+    apMac?: string;
+    switchMac?: string;
+  } = {}): Promise<ApiResponse<InventoryClientRow[]>> {
+    if (USE_MOCKS) {
+      const filtered = MOCK_INVENTORY_CLIENTS.filter(
+        (c) => !filters.vlan || String(c.vlan_id) === filters.vlan
+      );
+      return { data: filtered, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    const qs = new URLSearchParams();
+    if (filters.site) qs.set("site", filters.site);
+    if (filters.vlan) qs.set("vlan", filters.vlan);
+    if (filters.apMac) qs.set("ap_mac", filters.apMac);
+    if (filters.switchMac) qs.set("switch_mac", filters.switchMac);
+    return fetchJson(`/inventory/clients?${qs.toString()}`);
+  },
+
+  async getInventoryPorts(deviceId?: string): Promise<ApiResponse<SwitchPortRow[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: MOCK_INVENTORY_PORTS.filter((p) => !deviceId || p.device_id === deviceId),
+        meta: buildMeta("unifi_local_controller", "1h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (deviceId) qs.set("device_id", deviceId);
+    return fetchJson(`/inventory/ports?${qs.toString()}`);
+  },
+
+  async getInventoryChanges(limit = 100): Promise<ApiResponse<InventoryChangeRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_INVENTORY_CHANGES, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson(`/inventory/changes?limit=${limit}`);
+  },
+
+  async getInventoryDiagnostics(): Promise<ApiResponse<InventoryDiagnosticsResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockInventoryDiagnostics(), meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson("/diagnostics/inventory");
+  },
+
+  async probeInventoryCapabilities(): Promise<
+    ApiResponse<{
+      configured: boolean;
+      error?: string;
+      capabilities: InventoryDiagnosticsResponse["capabilities"];
+    }>
+  > {
+    if (USE_MOCKS) {
+      return {
+        data: { configured: true, capabilities: getMockInventoryDiagnostics().capabilities },
+        meta: buildMeta("unifi_local_controller", "1h"),
+      };
+    }
+    return fetchJson("/diagnostics/inventory/capabilities");
+  },
+
+  async triggerInventorySync(): Promise<ApiResponse<Record<string, unknown>>> {
+    if (USE_MOCKS) {
+      return { data: { status: "ok" }, meta: buildMeta("unifi_local_controller", "1h") };
+    }
+    return fetchJson("/inventory/sync", { method: "POST" });
+  },
+
+  // ---- Phase 6 Flows, System Log & Alerting APIs ----
+
+  async getTrafficFlows(filters: {
+    range?: HistoryRange;
+    action?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<ApiResponse<TrafficFlowRow[]> & { total?: number }> {
+    if (USE_MOCKS) {
+      return {
+        data: MOCK_TRAFFIC_FLOWS,
+        total: MOCK_TRAFFIC_FLOWS.length,
+        meta: buildMeta("unifi_v2_traffic_flows", "1h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (filters.range) qs.set("range", filters.range);
+    if (filters.action) qs.set("action", filters.action);
+    if (filters.search) qs.set("search", filters.search);
+    if (filters.limit !== undefined) qs.set("limit", String(filters.limit));
+    if (filters.offset !== undefined) qs.set("offset", String(filters.offset));
+    return fetchJson(`/traffic/flows?${qs.toString()}`);
+  },
+
+  async triggerFlowSync(): Promise<ApiResponse<Record<string, unknown>>> {
+    if (USE_MOCKS) {
+      return { data: { status: "ok" }, meta: buildMeta("unifi_v2_traffic_flows", "1h") };
+    }
+    return fetchJson("/flows/sync", { method: "POST" });
+  },
+
+  async getFlowDiagnostics(): Promise<ApiResponse<FlowDiagnosticsResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockFlowDiagnostics(), meta: buildMeta("unifi_v2_traffic_flows", "1h") };
+    }
+    return fetchJson("/diagnostics/flows");
+  },
+
+  async getSystemLog(filters: {
+    range?: HistoryRange;
+    category?: string;
+    search?: string;
+    limit?: number;
+  } = {}): Promise<ApiResponse<SystemLogEventRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_SYSLOG_EVENTS, meta: buildMeta("unifi_v2_system_log", "24h") };
+    }
+    const qs = new URLSearchParams();
+    if (filters.range) qs.set("range", filters.range);
+    if (filters.category) qs.set("category", filters.category);
+    if (filters.search) qs.set("search", filters.search);
+    if (filters.limit !== undefined) qs.set("limit", String(filters.limit));
+    return fetchJson(`/security/system-log?${qs.toString()}`);
+  },
+
+  async updateAlertStatus(
+    id: string,
+    status: "open" | "acknowledged" | "resolved",
+    owner?: string
+  ): Promise<ApiResponse<AlertItem[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_ALERTS, meta: buildMeta("alert_engine", "24h") };
+    }
+    return fetchJson("/alerts", {
+      method: "POST",
+      body: JSON.stringify({ id, status, owner }),
+    });
+  },
+
+  async getAlertRules(): Promise<ApiResponse<AlertRuleRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_ALERT_RULES, meta: buildMeta("alert_engine", "24h") };
+    }
+    return fetchJson("/alerts/rules");
+  },
+
+  async updateAlertRule(payload: {
+    rule_id: string;
+    threshold_value?: number;
+    enabled?: boolean;
+  }): Promise<ApiResponse<AlertRuleRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_ALERT_RULES, meta: buildMeta("alert_engine", "24h") };
+    }
+    return fetchJson("/alerts/rules", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // ---- Phase 7 Dashboard Rankings, Investigation & Packet Analyzer ----
+
+  async getDashboardTopApplications(
+    range: TimeRangePreset,
+    siteId: string,
+    sortBy = "total_bytes",
+    limit = 8
+  ): Promise<ApiResponse<DashboardTopAppsResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockDashboardTopApps(siteId),
+        meta: buildMeta("unifi_v2_traffic_flows", range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId, sortBy, limit: String(limit) });
+    return fetchJson(`/dashboard/top-applications?${qs.toString()}`);
+  },
+
+  async getDashboardTopClients(
+    range: TimeRangePreset,
+    siteId: string,
+    sortBy = "total_bytes",
+    limit = 8
+  ): Promise<ApiResponse<DashboardTopClientsResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockDashboardTopClients(siteId),
+        meta: buildMeta("unifi_v2_traffic_flows", range),
+      };
+    }
+    const qs = new URLSearchParams({ range, siteId, sortBy, limit: String(limit) });
+    return fetchJson(`/dashboard/top-clients?${qs.toString()}`);
+  },
+
+  async getTrafficInvestigation(params: {
+    siteId: string;
+    timestamp?: string;
+    from?: string;
+    to?: string;
+    interval?: string;
+    gatewayDeviceId?: string;
+  }): Promise<ApiResponse<TrafficInvestigationResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockTrafficInvestigation(params.timestamp || new Date().toISOString(), params.siteId),
+        meta: buildMeta("wan_metrics + unifi_v2_traffic_flows", "15m"),
+      };
+    }
+    const qs = new URLSearchParams({ siteId: params.siteId });
+    if (params.timestamp) qs.set("timestamp", params.timestamp);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.interval) qs.set("interval", params.interval);
+    if (params.gatewayDeviceId) qs.set("gatewayDeviceId", params.gatewayDeviceId);
+    return fetchJson(`/investigation/traffic?${qs.toString()}`);
+  },
+
+  async getPacketCapabilities(): Promise<ApiResponse<CaptureCapabilitiesResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockCaptureCapabilities(), meta: buildMeta("packet_capture_adapter", "15m") };
+    }
+    return fetchJson("/packets/capabilities");
+  },
+
+  async getPacketSessions(siteId?: string): Promise<ApiResponse<CaptureSessionRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_CAPTURE_SESSIONS, meta: buildMeta("packet_capture_sessions", "15m") };
+    }
+    const qs = siteId ? `?siteId=${encodeURIComponent(siteId)}` : "";
+    return fetchJson(`/packets/sessions${qs}`);
+  },
+
+  async createPacketSession(body: {
+    siteId: string;
+    source_id: string;
+    interface_name: string;
+    filter?: Record<string, unknown>;
+    snaplen?: number;
+    duration_limit_sec?: number;
+    max_packets?: number;
+  }): Promise<ApiResponse<CaptureSessionRow>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_CAPTURE_SESSIONS[0], meta: buildMeta(body.source_id, "15m") };
+    }
+    return fetchJson("/packets/sessions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
+  async startPacketSession(sessionId: string): Promise<ApiResponse<CaptureSessionRow>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_CAPTURE_SESSIONS[0], meta: buildMeta("pcap_import", "15m") };
+    }
+    return fetchJson(`/packets/sessions/${encodeURIComponent(sessionId)}/start`, { method: "POST" });
+  },
+
+  async stopPacketSession(sessionId: string): Promise<ApiResponse<CaptureSessionRow>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_CAPTURE_SESSIONS[0], meta: buildMeta("pcap_import", "15m") };
+    }
+    return fetchJson(`/packets/sessions/${encodeURIComponent(sessionId)}/stop`, { method: "POST" });
+  },
+
+  async deletePacketSession(sessionId: string): Promise<ApiResponse<{ deleted: boolean }>> {
+    if (USE_MOCKS) {
+      return { data: { deleted: true }, meta: buildMeta("packet_capture_sessions", "15m") };
+    }
+    return fetchJson(`/packets/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  },
+
+  async importPacketFile(file: File, siteId: string): Promise<ApiResponse<CaptureSessionRow>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_CAPTURE_SESSIONS[0], meta: buildMeta("pcap_import", "15m") };
+    }
+    const qs = new URLSearchParams({ siteId, filename: file.name });
+    const res = await fetch(`${API_BASE}/packets/import?${qs.toString()}`, {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-User-Role": currentAuthHeaders.role,
+        "X-Actor-Name": currentAuthHeaders.actor,
+        "X-Capture-Filename": file.name,
+      },
+      body: await file.arrayBuffer(),
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j?.error) detail = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(`API ${res.status}: ${detail}`);
+    }
+    return (await res.json()) as ApiResponse<CaptureSessionRow>;
+  },
+
+  async getSessionPackets(
+    sessionId: string,
+    filters: {
+      protocol?: string;
+      srcIp?: string;
+      dstIp?: string;
+      port?: string;
+      search?: string;
+      sortBy?: string;
+      sortDir?: string;
+      limit?: number;
+      offset?: number;
+    } = {}
+  ): Promise<ApiResponse<PacketSummary[]> & { total?: number }> {
+    if (USE_MOCKS) {
+      const f = (filters.search || "").trim().toLowerCase();
+      const rows = f
+        ? MOCK_PACKETS.filter(
+            (p) =>
+              p.protocol.toLowerCase().includes(f) ||
+              (p.src ?? "").toLowerCase().includes(f) ||
+              (p.dst ?? "").toLowerCase().includes(f) ||
+              p.info.toLowerCase().includes(f)
+          )
+        : MOCK_PACKETS;
+      return { data: rows, total: rows.length, meta: buildMeta("pcap_decoder", "15m") };
+    }
+    const qs = new URLSearchParams();
+    if (filters.protocol) qs.set("protocol", filters.protocol);
+    if (filters.srcIp) qs.set("srcIp", filters.srcIp);
+    if (filters.dstIp) qs.set("dstIp", filters.dstIp);
+    if (filters.port) qs.set("port", filters.port);
+    if (filters.search) qs.set("search", filters.search);
+    if (filters.sortBy) qs.set("sortBy", filters.sortBy);
+    if (filters.sortDir) qs.set("sortDir", filters.sortDir);
+    if (filters.limit !== undefined) qs.set("limit", String(filters.limit));
+    if (filters.offset !== undefined) qs.set("offset", String(filters.offset));
+    return fetchJson(`/packets/sessions/${encodeURIComponent(sessionId)}/packets?${qs.toString()}`);
+  },
+
+  async getSessionPacketDetail(
+    sessionId: string,
+    packetId: string,
+    includePayload: boolean
+  ): Promise<ApiResponse<PacketDetail>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockPacketDetail(packetId, includePayload),
+        meta: buildMeta("pcap_decoder", "15m"),
+      };
+    }
+    const qs = new URLSearchParams({ includePayload: String(includePayload) });
+    return fetchJson(
+      `/packets/sessions/${encodeURIComponent(sessionId)}/packets/${encodeURIComponent(packetId)}?${qs.toString()}`
+    );
+  },
+
+  async downloadSessionCapture(sessionId: string, filename = `${sessionId}.pcap`): Promise<void> {
+    if (USE_MOCKS) return;
+    const res = await fetch(`${API_BASE}/packets/sessions/${encodeURIComponent(sessionId)}/download`, {
+      credentials: "include",
+      headers: {
+        "X-User-Role": currentAuthHeaders.role,
+        "X-Actor-Name": currentAuthHeaders.actor,
+      },
+    });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j?.error) detail = j.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(`API ${res.status}: ${detail}`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  async getPacketAudit(sessionId?: string): Promise<ApiResponse<PacketAuditEventRow[]>> {
+    if (USE_MOCKS) {
+      return { data: MOCK_PACKET_AUDIT, meta: buildMeta("packet_audit_events", "24h") };
+    }
+    const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : "";
+    return fetchJson(`/packets/audit${qs}`);
+  },
+
+  // ---- Phase 8 Security Posture, Protocols, DNS/TLS, Reports & Governance ----
+
+  async getSecurityPosture(
+    range: TimeRangePreset,
+    siteId: string,
+    filters: { action?: string; search?: string } = {}
+  ): Promise<ApiResponse<SecurityPostureResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockSecurityPosture(), meta: buildMeta("unifi_v2_firewall_policies", range) };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    if (filters.action) qs.set("action", filters.action);
+    if (filters.search) qs.set("search", filters.search);
+    return fetchJson(`/security/posture?${qs.toString()}`);
+  },
+
+  async triggerSecuritySync(): Promise<ApiResponse<{ status: string; policies_upserted: number }>> {
+    if (USE_MOCKS) {
+      return { data: { status: "ok", policies_upserted: 2 }, meta: buildMeta("unifi_v2_firewall_policies", "24h") };
+    }
+    return fetchJson("/security/sync", { method: "POST" });
+  },
+
+  async getProtocolBreakdown(
+    range: TimeRangePreset,
+    siteId: string
+  ): Promise<ApiResponse<ProtocolBreakdownResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockProtocolBreakdown(), meta: buildMeta("unifi_v2_traffic_flows", range) };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    return fetchJson(`/traffic/protocols?${qs.toString()}`);
+  },
+
+  async getDnsTlsMetadata(
+    range: TimeRangePreset,
+    siteId: string,
+    search?: string
+  ): Promise<ApiResponse<DnsTlsMetadataResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockDnsTlsMetadata(), meta: buildMeta("unifi_v2_flows + pcap_metadata", range) };
+    }
+    const qs = new URLSearchParams({ range, siteId });
+    if (search) qs.set("search", search);
+    return fetchJson(`/investigation/dns-tls?${qs.toString()}`);
+  },
+
+  async generateReport(
+    type: string,
+    range: HistoryRange,
+    siteId: string
+  ): Promise<ApiResponse<GeneratedReportResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockReport(type), meta: buildMeta("sqlite_history", "24h") };
+    }
+    const qs = new URLSearchParams({ type, range, siteId, format: "json" });
+    return fetchJson(`/reports/generate?${qs.toString()}`);
+  },
+
+  async downloadReportCsv(type: string, range: HistoryRange, siteId: string): Promise<void> {
+    if (USE_MOCKS) return;
+    const qs = new URLSearchParams({ type, range, siteId, format: "csv" });
+    const res = await fetch(`${API_BASE}/reports/generate?${qs.toString()}`, {
+      credentials: "include",
+    });
+    if (!res.ok) throw new Error(`API ${res.status}: Failed to generate CSV report`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `unifi_${type}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  async getAdminOverview(): Promise<ApiResponse<AdminOverviewResponse>> {
+    if (USE_MOCKS) {
+      return { data: getMockAdminOverview(), meta: buildMeta("system_governance", "24h") };
+    }
+    return fetchJson("/admin/overview");
+  },
+
+  async getOverviewTopUsage(params: {
+    range?: string;
+    from?: string;
+    to?: string;
+    metric?: "total" | "rx" | "tx";
+    network?: string;
+    app?: string;
+    client?: string;
+    siteId?: string;
+    limit?: number;
+  }): Promise<ApiResponse<OverviewTopUsageResponse>> {
+    if (USE_MOCKS) {
+      const data = getMockOverviewTopUsage(params.siteId || "default", {
+        ...params,
+        includeUsers:
+          currentAuthHeaders.role === "investigator" ||
+          currentAuthHeaders.role === "administrator",
+      });
+      return {
+        data,
+        meta: buildMeta(
+          data.resolution === "unavailable"
+            ? "not_collected"
+            : data.resolution === "hourly_rollup"
+              ? "hourly_rollup"
+              : "unifi_v2_traffic_flows",
+          (params.range || "24h") as TimeRangePreset
+        ),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.metric) qs.set("metric", params.metric);
+    if (params.network) qs.set("network", params.network);
+    if (params.app) qs.set("app", params.app);
+    if (params.client) qs.set("client", params.client);
+    if (params.siteId) qs.set("siteId", params.siteId);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return fetchJson(`/overview/top-usage?${qs.toString()}`);
+  },
+
+  async getOverviewTopUsageUserDetail(
+    clientId: string,
+    params: {
+      range?: string;
+      from?: string;
+      to?: string;
+      metric?: "total" | "rx" | "tx";
+      siteId?: string;
+    }
+  ): Promise<ApiResponse<OverviewTopUsageUserDetailResponse>> {
+    if (USE_MOCKS) {
+      if (
+        currentAuthHeaders.role !== "investigator" &&
+        currentAuthHeaders.role !== "administrator"
+      ) {
+        throw new Error("API 403: Forbidden");
+      }
+      return {
+        data: getMockOverviewTopUsageUserDetail(clientId, params.siteId || "default"),
+        meta: buildMeta("unifi_v2_traffic_flows", (params.range || "24h") as TimeRangePreset),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.from) qs.set("from", params.from);
+    if (params.to) qs.set("to", params.to);
+    if (params.metric) qs.set("metric", params.metric);
+    if (params.siteId) qs.set("siteId", params.siteId);
+    return fetchJson(
+      `/overview/top-usage/users/${encodeURIComponent(clientId)}?${qs.toString()}`
+    );
+  },
+
+  async getPerformanceDiagnostics(): Promise<ApiResponse<PerformanceDiagnosticsResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockPerformanceDiagnostics(),
+        meta: buildMeta("server_timing", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<PerformanceDiagnosticsResponse>>("/diagnostics/performance");
+  },
+
+  async getWebsitesSummary(params: { range?: string; siteId?: string }): Promise<ApiResponse<WebsitesSummaryResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockWebsitesSummary(params.siteId || "default"),
+        meta: buildMeta("domain_visibility", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.siteId) qs.set("siteId", params.siteId);
+    return fetchJson(`/websites/summary?${qs.toString()}`);
+  },
+
+  async getWebsitesList(params: {
+    range?: string;
+    siteId?: string;
+    search?: string;
+    client?: string;
+    vlan?: string;
+    classification?: string;
+    evidenceType?: string;
+    confidence?: string;
+    sortBy?: string;
+    sortDir?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<ApiResponse<WebsitesListResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockWebsitesList(params.siteId || "default", params.search || "", params.classification || ""),
+        meta: buildMeta("domain_visibility", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return fetchJson(`/websites?${qs.toString()}`);
+  },
+
+  async getWebsiteDetail(domain: string, params: { range?: string; siteId?: string } = {}): Promise<ApiResponse<WebsiteDetailResponse>> {
+    if (USE_MOCKS) {
+      const includeClients =
+        currentAuthHeaders.role === "investigator" || currentAuthHeaders.role === "administrator";
+      return {
+        data: getMockWebsiteDetail(domain, includeClients),
+        meta: buildMeta("domain_visibility", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.siteId) qs.set("siteId", params.siteId);
+    return fetchJson(`/websites/${encodeURIComponent(domain)}?${qs.toString()}`);
+  },
+
+  async getWebsiteClients(domain: string, params: { range?: string; siteId?: string; page?: number; pageSize?: number } = {}): Promise<ApiResponse<WebsiteClientsResponse>> {
+    if (USE_MOCKS) {
+      const detail = getMockWebsiteDetail(domain, true);
+      return {
+        data: { total: detail.clients?.length ?? 0, page: 1, page_size: 25, rows: detail.clients ?? [] },
+        meta: buildMeta("domain_visibility", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return fetchJson(`/websites/${encodeURIComponent(domain)}/clients?${qs.toString()}`);
+  },
+
+  async getClientWebsites(clientId: string, params: {
+    range?: string;
+    siteId?: string;
+    evidenceType?: string;
+    classification?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<ApiResponse<ClientWebsitesResponse>> {
+    if (USE_MOCKS) {
+      if (
+        currentAuthHeaders.role !== "investigator" &&
+        currentAuthHeaders.role !== "administrator"
+      ) {
+        throw new Error("API 403: Forbidden");
+      }
+      return {
+        data: getMockClientWebsites(clientId),
+        meta: buildMeta("domain_visibility", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return fetchJson(`/clients/${encodeURIComponent(clientId)}/websites?${qs.toString()}`);
+  },
+
+  async getUnknownTrafficSummary(params: { range?: string; siteId?: string } = {}): Promise<ApiResponse<UnknownTrafficSummaryResponse>> {
+    if (USE_MOCKS) {
+      const includeClients =
+        currentAuthHeaders.role === "investigator" || currentAuthHeaders.role === "administrator";
+      return {
+        data: getMockUnknownTrafficSummary(params.siteId || "default", includeClients),
+        meta: buildMeta("unknown_flow_classifications", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    if (params.range) qs.set("range", params.range);
+    if (params.siteId) qs.set("siteId", params.siteId);
+    return fetchJson(`/traffic/unknown/summary?${qs.toString()}`);
+  },
+
+  async getUnknownTrafficFlows(params: {
+    range?: string;
+    siteId?: string;
+    reason?: string;
+    search?: string;
+    port?: string;
+    page?: number;
+    pageSize?: number;
+  } = {}): Promise<ApiResponse<UnknownTrafficFlowsResponse>> {
+    if (USE_MOCKS) {
+      const maskClients =
+        currentAuthHeaders.role !== "investigator" && currentAuthHeaders.role !== "administrator";
+      return {
+        data: getMockUnknownTrafficFlows(params.siteId || "default", params.reason || "", maskClients),
+        meta: buildMeta("unknown_flow_classifications", params.range || "24h"),
+      };
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    }
+    return fetchJson(`/traffic/unknown?${qs.toString()}`);
+  },
+
+  async getDomainVisibilityDiagnostics(): Promise<ApiResponse<DomainVisibilityDiagnosticsResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockDomainVisibilityDiagnostics(),
+        meta: buildMeta("domain_visibility", "24h"),
+      };
+    }
+    return fetchJson("/diagnostics/domain-visibility");
+  },
+
+  async promoteWebsiteRule(body: {
+    domain: string;
+    app_name: string;
+    category_name?: string;
+    reason?: string;
+    confirm_medium?: boolean;
+  }): Promise<ApiResponse<PromoteDomainRuleResponse>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          rule: {
+            rule_id: 99,
+            domain_pattern: body.domain,
+            app_id: 9099,
+            app_name: body.app_name,
+            category_id: 900,
+            category_name: body.category_name || "Custom Applications",
+          },
+          reclassified_flows: 145,
+          precedence_note: "Mock promoted rule.",
+          conflict_warning: null,
+        },
+        meta: buildMeta("custom_application_rules", "1h"),
+      };
+    }
+    return fetchJson("/websites/rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+};

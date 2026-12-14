@@ -1,0 +1,29 @@
+{
+  "meta": { "rc": "ok" },
+  "data": [
+    {
+      "mac": "11:22:33:44:55:00",
+      "name": "UDM Pro",
+      "model": "UDMPRO",
+      "uptime": 864000,
+      "num_sta": 42,
+      "state": 1,
+      "system-stats": {
+        "cpu": "18.5",
+        "mem": "62.1"
+      }
+    },
+    {
+      "mac": "11:22:33:44:55:01",
+      "hostname": "AP-Floor1",
+      "model": "U6PRO",
+      "uptime": 432000,
+      "num_sta": 19,
+      "state": 1,
+      "system-stats": {
+        "cpu": "9.0",
+        "mem": "41.2"
+      }
+    }
+  ]
+}

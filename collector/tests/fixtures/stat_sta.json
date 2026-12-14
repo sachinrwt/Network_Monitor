@@ -1,0 +1,23 @@
+{
+  "meta": { "rc": "ok" },
+  "data": [
+    {
+      "mac": "AA:BB:CC:DD:EE:01",
+      "hostname": "laptop-01",
+      "network": "Corporate",
+      "ap_mac": "11:22:33:44:55:01",
+      "rx_bytes": 1000000,
+      "tx_bytes": 250000,
+      "signal": -58,
+      "satisfaction": 98
+    },
+    {
+      "mac": "AA:BB:CC:DD:EE:02",
+      "name": "printer-lobby",
+      "network": "IoT",
+      "sw_mac": "11:22:33:44:55:02",
+      "rx_bytes": 50000,
+      "tx_bytes": 12000
+    }
+  ]
+}

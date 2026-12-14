@@ -1,0 +1,28 @@
+# Secrets and local environment
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Captured live fixtures (do not commit real network identifiers/secrets)
+fixtures_live/
+*.pcap
+*.pcapng
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+*.tsbuildinfo
+
+# Phase 3 local SQLite history database
+data/
+*.db
+*.db-wal
+*.db-shm
+

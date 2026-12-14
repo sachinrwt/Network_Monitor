@@ -1,0 +1,27 @@
+{
+  "meta": { "rc": "ok" },
+  "data": [
+    {
+      "subsystem": "wan",
+      "status": "ok",
+      "rx_bytes-r": 1250000.5,
+      "tx_bytes-r": 320000.25,
+      "num_sta": 42,
+      "uptime_stats": {
+        "WAN": {
+          "latency_average": 14.2
+        }
+      }
+    },
+    {
+      "subsystem": "wlan",
+      "status": "ok",
+      "num_sta": 30
+    },
+    {
+      "subsystem": "lan",
+      "status": "ok",
+      "num_sta": 12
+    }
+  ]
+}
