@@ -11,13 +11,13 @@ import type { HistoryRange } from "@/types/network";
 const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 
 export function SystemLogPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("24h");
   const [category, setCategory] = useState("");
   const [search, setSearch] = useState("");
 
   const query = useQuery({
-    queryKey: ["system-log", range, category, search],
+    queryKey: ["system-log", managedDeviceId, range, category, search],
     queryFn: () =>
       apiClient.getSystemLog({
         range,
@@ -25,6 +25,7 @@ export function SystemLogPage() {
         search,
         limit: 150,
       }),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

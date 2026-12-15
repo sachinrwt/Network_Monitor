@@ -281,6 +281,7 @@ export class PacketCaptureManager {
     const recovered = this.store.markInterruptedCaptureSessions(this.now().toISOString());
     for (const s of recovered) {
       this.store.logPacketAudit({
+        controllerId: s.controller_id || "ctrl-primary",
         sessionId: s.session_id,
         action: "failed",
         actor: "system",
@@ -291,29 +292,36 @@ export class PacketCaptureManager {
     return recovered.length;
   }
 
-  getCaptureConfig() {
+  getCaptureConfig(controller = null) {
     const env = loadRootEnv(this.envPath);
-    const udmHost = (env.CAPTURE_SSH_HOST || extractHostFromUrl(env.UNIFI_LOCAL_BASE_URL || env.UNIFI_HOST) || "").trim();
+    const isPrimary = !controller || controller.id === "ctrl-primary";
+    const ctrlHost = controller?.base_url ? extractHostFromUrl(controller.base_url) : "";
+    const udmHost = (
+      ctrlHost ||
+      (isPrimary ? env.CAPTURE_SSH_HOST || extractHostFromUrl(env.UNIFI_LOCAL_BASE_URL || env.UNIFI_HOST) : "")
+    ).trim();
     const udmPort = Number(env.CAPTURE_SSH_PORT || 22);
-    const udmUser = (env.CAPTURE_SSH_USER || "").trim();
-    const udmKeyPath = (env.CAPTURE_SSH_KEY_PATH || "").trim();
-    const udmPass = (env.CAPTURE_SSH_PASS || env.UNIFI_LOCAL_SSH_PASS || "").trim();
+    const udmUser = isPrimary ? (env.CAPTURE_SSH_USER || "").trim() : "";
+    const udmKeyPath = isPrimary ? (env.CAPTURE_SSH_KEY_PATH || "").trim() : "";
+    const udmPass = isPrimary ? (env.CAPTURE_SSH_PASS || env.UNIFI_LOCAL_SSH_PASS || "").trim() : "";
     const udmIfaces = (env.CAPTURE_SSH_IFACES || "br0,eth8,eth9,eth4")
       .split(",")
       .map((s) => s.trim())
       .filter((s) => SAFE_IFACE_RE.test(s));
 
-    const sensorHost = (env.CAPTURE_SENSOR_HOST || "").trim();
+    const sensorHost = isPrimary ? (env.CAPTURE_SENSOR_HOST || "").trim() : "";
     const sensorPort = Number(env.CAPTURE_SENSOR_PORT || 22);
-    const sensorUser = (env.CAPTURE_SENSOR_USER || "").trim();
-    const sensorKeyPath = (env.CAPTURE_SENSOR_KEY_PATH || "").trim();
-    const sensorPass = (env.CAPTURE_SENSOR_PASS || "").trim();
+    const sensorUser = isPrimary ? (env.CAPTURE_SENSOR_USER || "").trim() : "";
+    const sensorKeyPath = isPrimary ? (env.CAPTURE_SENSOR_KEY_PATH || "").trim() : "";
+    const sensorPass = isPrimary ? (env.CAPTURE_SENSOR_PASS || "").trim() : "";
     const sensorIfaces = (env.CAPTURE_SENSOR_IFACES || "eth0,eth1")
       .split(",")
       .map((s) => s.trim())
       .filter((s) => SAFE_IFACE_RE.test(s));
 
     return {
+      controllerId: controller?.id || "ctrl-primary",
+      isPrimary,
       udm: {
         sourceId: "udm_ssh_tcpdump",
         host: udmHost,
@@ -335,8 +343,11 @@ export class PacketCaptureManager {
     };
   }
 
-  async probeCapabilities() {
-    const cfg = this.getCaptureConfig();
+  async probeCapabilities({ controllerId = "ctrl-primary", controller = null } = {}) {
+    const resolvedController =
+      controller ||
+      (this.store?.registry?.getDevice ? this.store.registry.getDevice(controllerId) : null);
+    const cfg = this.getCaptureConfig(resolvedController || { id: controllerId });
     const probedAt = this.now().toISOString();
 
     const [udmTcp, sensorTcp] = await Promise.all([
@@ -448,10 +459,11 @@ export class PacketCaptureManager {
     ];
 
     for (const s of sources) {
-      this.store.upsertCaptureSource(s);
+      this.store.upsertCaptureSource({ ...s, controller_id: cfg.controllerId });
     }
 
     return {
+      controller_id: cfg.controllerId,
       probed_at_utc: probedAt,
       decoder: "node-native-pcap-pcapng",
       tshark_installed: false,
@@ -480,6 +492,7 @@ export class PacketCaptureManager {
   }
 
   createSession({
+    controllerId = "ctrl-primary",
     siteId = "default",
     sourceId = "udm_ssh_tcpdump",
     interfaceName = "br0",
@@ -507,6 +520,7 @@ export class PacketCaptureManager {
     const nowIso = this.now().toISOString();
 
     const session = {
+      controller_id: controllerId,
       session_id: sessionId,
       site_id: siteId,
       source_id: sourceId,
@@ -531,22 +545,24 @@ export class PacketCaptureManager {
 
     this.store.insertCaptureSession(session);
     this.store.logPacketAudit({
+      controllerId,
       sessionId,
       action: "created",
       actor,
       detail: `Created ${sourceId} session on ${safeIface}${safeFilter ? ` [filter: ${safeFilter}]` : ""}`,
       createdAt: nowIso,
     });
-    return this.store.queryCaptureSession(sessionId);
+    return this.store.queryCaptureSession(sessionId, controllerId);
   }
 
-  async startSession(sessionId, { actor = "administrator" } = {}) {
-    const session = this.store.queryCaptureSession(sessionId);
+  async startSession(sessionId, { actor = "administrator", controllerId = null } = {}) {
+    const session = this.store.queryCaptureSession(sessionId, controllerId);
     if (!session) {
       const err = new Error(`Capture session ${sessionId} not found`);
       err.statusCode = 404;
       throw err;
     }
+    const effectiveControllerId = session.controller_id || controllerId || "ctrl-primary";
     if (session.status === "running") {
       const err = new Error(`Capture session ${sessionId} is already running`);
       err.statusCode = 409;
@@ -558,7 +574,11 @@ export class PacketCaptureManager {
       throw err;
     }
 
-    const activeOnSame = this.store.findRunningSession(session.source_id, session.interface_name);
+    const activeOnSame = this.store.findRunningSession(
+      session.source_id,
+      session.interface_name,
+      effectiveControllerId
+    );
     if (activeOnSame && activeOnSame.session_id !== sessionId) {
       const err = new Error(
         `Conflicting capture session ${activeOnSame.session_id} is already running on ${session.source_id}/${session.interface_name}`
@@ -567,7 +587,7 @@ export class PacketCaptureManager {
       throw err;
     }
 
-    const caps = await this.probeCapabilities();
+    const caps = await this.probeCapabilities({ controllerId: effectiveControllerId });
     const srcCap = caps.sources.find((s) => s.source_id === session.source_id);
     if (!srcCap || srcCap.status !== "available") {
       const reason = srcCap?.reason || `Capture source ${session.source_id} unavailable`;
@@ -578,6 +598,7 @@ export class PacketCaptureManager {
         updated_at_utc: nowIso,
       });
       this.store.logPacketAudit({
+        controllerId: effectiveControllerId,
         sessionId,
         action: "failed",
         actor,
@@ -589,7 +610,10 @@ export class PacketCaptureManager {
       throw err;
     }
 
-    const cfg = this.getCaptureConfig();
+    const resolvedController = this.store?.registry?.getDevice
+      ? this.store.registry.getDevice(effectiveControllerId)
+      : null;
+    const cfg = this.getCaptureConfig(resolvedController || { id: effectiveControllerId });
     const target = session.source_id === "remote_sensor_ssh" ? cfg.sensor : cfg.udm;
 
     const fileId = `file-${crypto.randomUUID().slice(0, 12)}`;
@@ -665,6 +689,7 @@ export class PacketCaptureManager {
     });
 
     this.store.insertCaptureFile({
+      controller_id: effectiveControllerId,
       file_id: fileId,
       session_id: sessionId,
       relative_name: relativeName,
@@ -685,6 +710,7 @@ export class PacketCaptureManager {
     });
 
     this.store.logPacketAudit({
+      controllerId: effectiveControllerId,
       sessionId,
       action: "started",
       actor,
@@ -754,7 +780,7 @@ export class PacketCaptureManager {
         });
 
         if (fileSize >= 24) {
-          this.indexCaptureFile(sessionId, fullPath);
+          this.indexCaptureFile(sessionId, fullPath, effectiveControllerId);
         }
         this.enforceRetentionAndQuota();
       });
@@ -763,16 +789,17 @@ export class PacketCaptureManager {
     child.on("error", (err) => finalize(1, err));
     child.on("close", (code) => finalize(code, null));
 
-    return this.store.queryCaptureSession(sessionId);
+    return this.store.queryCaptureSession(sessionId, effectiveControllerId);
   }
 
-  async stopSession(sessionId, { actor = "administrator" } = {}) {
-    const session = this.store.queryCaptureSession(sessionId);
+  async stopSession(sessionId, { actor = "administrator", controllerId = null } = {}) {
+    const session = this.store.queryCaptureSession(sessionId, controllerId);
     if (!session) {
       const err = new Error(`Capture session ${sessionId} not found`);
       err.statusCode = 404;
       throw err;
     }
+    const effectiveControllerId = session.controller_id || controllerId || "ctrl-primary";
 
     const active = this.activeProcesses.get(sessionId);
     const nowIso = this.now().toISOString();
@@ -785,7 +812,7 @@ export class PacketCaptureManager {
           updated_at_utc: nowIso,
         });
       }
-      return this.store.queryCaptureSession(sessionId);
+      return this.store.queryCaptureSession(sessionId, effectiveControllerId);
     }
 
     active.markStop();
@@ -794,6 +821,7 @@ export class PacketCaptureManager {
       updated_at_utc: nowIso,
     });
     this.store.logPacketAudit({
+      controllerId: effectiveControllerId,
       sessionId,
       action: "stopped",
       actor,
@@ -807,10 +835,11 @@ export class PacketCaptureManager {
       // ignore if already exited
     }
 
-    return this.store.queryCaptureSession(sessionId);
+    return this.store.queryCaptureSession(sessionId, effectiveControllerId);
   }
 
   importCaptureBuffer({
+    controllerId = "ctrl-primary",
     buffer,
     originalFilename = "upload.pcap",
     siteId = "default",
@@ -840,6 +869,7 @@ export class PacketCaptureManager {
     const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
 
     this.store.insertCaptureSession({
+      controller_id: controllerId,
       session_id: sessionId,
       site_id: siteId,
       source_id: sourceId,
@@ -863,6 +893,7 @@ export class PacketCaptureManager {
     });
 
     this.store.insertCaptureFile({
+      controller_id: controllerId,
       file_id: fileId,
       session_id: sessionId,
       relative_name: relativeName,
@@ -873,6 +904,7 @@ export class PacketCaptureManager {
     });
 
     this.store.logPacketAudit({
+      controllerId,
       sessionId,
       action: "imported",
       actor,
@@ -880,17 +912,17 @@ export class PacketCaptureManager {
       createdAt: nowIso,
     });
 
-    this.indexCaptureFile(sessionId, fullPath);
+    this.indexCaptureFile(sessionId, fullPath, controllerId);
     this.enforceRetentionAndQuota();
-    return this.store.queryCaptureSession(sessionId);
+    return this.store.queryCaptureSession(sessionId, controllerId);
   }
 
-  indexCaptureFile(sessionId, filePath) {
+  indexCaptureFile(sessionId, filePath, controllerId = "ctrl-primary") {
     const startIso = this.now().toISOString();
-    const runId = this.store.startPacketProcessingRun(sessionId, startIso);
+    const runId = this.store.startPacketProcessingRun(sessionId, startIso, controllerId);
     try {
       const parsed = parsePcapFile(filePath);
-      const count = this.store.replaceSessionPackets(sessionId, parsed.packets);
+      const count = this.store.replaceSessionPackets(sessionId, parsed.packets, controllerId);
       const timestamps = parsed.packets.map((p) => p.timestamp_utc).sort();
       const firstTs = timestamps[0] ?? null;
       const lastTs = timestamps.at(-1) ?? null;
@@ -908,6 +940,7 @@ export class PacketCaptureManager {
         updated_at_utc: finIso,
       });
       this.store.insertCaptureStat({
+        controllerId,
         sessionId,
         recordedAt: finIso,
         packetsCaptured: count,
@@ -925,6 +958,7 @@ export class PacketCaptureManager {
         errors: err.message,
       });
       this.store.insertCaptureStat({
+        controllerId,
         sessionId,
         recordedAt: finIso,
         packetsCaptured: null,
@@ -936,9 +970,10 @@ export class PacketCaptureManager {
     }
   }
 
-  getPacketDetailWithPayload(sessionId, packetId, { includePayload = false, actor = "investigator" } = {}) {
-    const pkt = this.store.queryPacketDetail(sessionId, packetId);
+  getPacketDetailWithPayload(sessionId, packetId, { includePayload = false, actor = "investigator", controllerId = null } = {}) {
+    const pkt = this.store.queryPacketDetail(sessionId, packetId, controllerId);
     if (!pkt) return null;
+    const effectiveControllerId = pkt.controller_id || controllerId || "ctrl-primary";
 
     let bytesHex = null;
     let redactedReason = null;
@@ -946,7 +981,7 @@ export class PacketCaptureManager {
     if (!includePayload) {
       redactedReason = "Payload bytes hidden: requires view_packet_payload permission.";
     } else {
-      const session = this.store.queryCaptureSession(sessionId);
+      const session = this.store.queryCaptureSession(sessionId, effectiveControllerId);
       const file = session?.file_id ? this.store.queryCaptureFile(session.file_id) : null;
       if (!file || file.deleted_at_utc) {
         redactedReason = "Capture file unavailable for payload inspection.";
@@ -960,6 +995,7 @@ export class PacketCaptureManager {
     }
 
     this.store.logPacketAudit({
+      controllerId: effectiveControllerId,
       sessionId,
       action: "viewed",
       actor,
@@ -979,13 +1015,14 @@ export class PacketCaptureManager {
     };
   }
 
-  deleteSession(sessionId, { actor = "administrator" } = {}) {
-    const session = this.store.queryCaptureSession(sessionId);
+  deleteSession(sessionId, { actor = "administrator", controllerId = null } = {}) {
+    const session = this.store.queryCaptureSession(sessionId, controllerId);
     if (!session) {
       const err = new Error(`Capture session ${sessionId} not found`);
       err.statusCode = 404;
       throw err;
     }
+    const effectiveControllerId = session.controller_id || controllerId || "ctrl-primary";
     if (session.status === "running") {
       const err = new Error("Cannot delete a running capture session; stop it first.");
       err.statusCode = 409;
@@ -1007,8 +1044,9 @@ export class PacketCaptureManager {
       this.store.markCaptureFileDeleted(file.file_id, nowIso);
     }
 
-    this.store.deleteCaptureSession(sessionId);
+    this.store.deleteCaptureSession(sessionId, effectiveControllerId);
     this.store.logPacketAudit({
+      controllerId: effectiveControllerId,
       sessionId,
       action: "deleted",
       actor,

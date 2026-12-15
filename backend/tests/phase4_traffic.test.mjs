@@ -134,18 +134,19 @@ test("Phase 4 HTTP endpoints report unavailable API metrics honestly and return 
   const addr = srv.address();
   const base = `http://127.0.0.1:${addr.port}`;
 
+  const authHeaders = { "X-User-Role": "administrator" };
   try {
-    const ttRes = await (await fetch(`${base}/api/v1/traffic/top-talkers?range=1h`)).json();
+    const ttRes = await (await fetch(`${base}/api/v1/traffic/top-talkers?range=1h`, { headers: authHeaders })).json();
     assert.equal(ttRes.data.client_traffic_available, false);
     assert.equal(ttRes.meta.source, "not_collected");
 
-    const appsRes = await (await fetch(`${base}/api/v1/traffic/applications?range=1h`)).json();
+    const appsRes = await (await fetch(`${base}/api/v1/traffic/applications?range=1h`, { headers: authHeaders })).json();
     assert.equal(appsRes.data.usage_available, false);
 
-    const cliRes = await (await fetch(`${base}/api/v1/traffic/clients/c1?range=1h`)).json();
+    const cliRes = await (await fetch(`${base}/api/v1/traffic/clients/c1?range=1h`, { headers: authHeaders })).json();
     assert.equal(cliRes.data.available, false);
 
-    const diagRes = await (await fetch(`${base}/api/v1/diagnostics/traffic`)).json();
+    const diagRes = await (await fetch(`${base}/api/v1/diagnostics/traffic`, { headers: authHeaders })).json();
     assert.ok(Array.isArray(diagRes.data.capabilities));
     assert.ok(diagRes.data.capabilities.some((c) => c.supported === false));
   } finally {

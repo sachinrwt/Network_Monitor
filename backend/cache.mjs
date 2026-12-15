@@ -81,6 +81,14 @@ export class ResponseCache {
     }
   }
 
+  invalidateMatching(substring) {
+    for (const key of this.entries.keys()) {
+      if (key.includes(substring)) {
+        this.entries.delete(key);
+      }
+    }
+  }
+
   clear() {
     this.entries.clear();
   }

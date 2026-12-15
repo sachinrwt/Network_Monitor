@@ -67,7 +67,7 @@ function ConfidenceBadge({ confidence }: { confidence: string }) {
 }
 
 export function WebsitesDomainsPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const canSeeClients = canViewTopUsageUsers(user.role);
@@ -95,14 +95,16 @@ export function WebsitesDomainsPage() {
   };
 
   const summaryQuery = useQuery({
-    queryKey: ["websites-summary", range, siteId],
+    queryKey: ["websites-summary", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getWebsitesSummary({ range, siteId }),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 
   const listQuery = useQuery({
     queryKey: [
       "websites-list",
+      managedDeviceId,
       range,
       siteId,
       search,
@@ -125,17 +127,17 @@ export function WebsitesDomainsPage() {
         pageSize: 20,
       }),
     placeholderData: keepPreviousData,
-    enabled: tab === "domains",
+    enabled: Boolean(managedDeviceId) && tab === "domains",
   });
 
   const unknownSummaryQuery = useQuery({
-    queryKey: ["unknown-traffic-summary", range, siteId, canSeeClients],
+    queryKey: ["unknown-traffic-summary", managedDeviceId, range, siteId, canSeeClients],
     queryFn: () => apiClient.getUnknownTrafficSummary({ range, siteId }),
-    enabled: tab === "unknown",
+    enabled: Boolean(managedDeviceId) && tab === "unknown",
   });
 
   const unknownFlowsQuery = useQuery({
-    queryKey: ["unknown-traffic-flows", range, siteId, reasonFilter, search, page, canSeeClients],
+    queryKey: ["unknown-traffic-flows", managedDeviceId, range, siteId, reasonFilter, search, page, canSeeClients],
     queryFn: () =>
       apiClient.getUnknownTrafficFlows({
         range,
@@ -146,13 +148,13 @@ export function WebsitesDomainsPage() {
         pageSize: 20,
       }),
     placeholderData: keepPreviousData,
-    enabled: tab === "unknown",
+    enabled: Boolean(managedDeviceId) && tab === "unknown",
   });
 
   const diagQuery = useQuery({
-    queryKey: ["domain-visibility-diagnostics"],
+    queryKey: ["domain-visibility-diagnostics", managedDeviceId],
     queryFn: () => apiClient.getDomainVisibilityDiagnostics(),
-    enabled: tab === "diagnostics",
+    enabled: Boolean(managedDeviceId) && tab === "diagnostics",
   });
 
   if (summaryQuery.isError) {

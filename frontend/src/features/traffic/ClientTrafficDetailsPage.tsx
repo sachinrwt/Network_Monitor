@@ -22,7 +22,7 @@ const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 export function ClientTrafficDetailsPage() {
   const { id } = useParams<{ id?: string }>();
   const navigate = useNavigate();
-  const { siteId, useUtc, darkMode } = useGlobalFilters();
+  const { siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const { user } = useAuth();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [chartSource, setChartSource] = useState<"auto" | "counters" | "flows">("auto");
@@ -30,8 +30,9 @@ export function ClientTrafficDetailsPage() {
   const activeId = id || "first";
 
   const query = useQuery({
-    queryKey: ["client-traffic-detail", activeId, range, siteId],
+    queryKey: ["client-traffic-detail", managedDeviceId, activeId, range, siteId],
     queryFn: () => apiClient.getClientTrafficDetail(activeId, range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

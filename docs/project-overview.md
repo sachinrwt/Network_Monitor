@@ -1,6 +1,6 @@
-# UniFi Network Monitor — Platform Overview (Phases 1–11)
+# UniFi Network Monitor — Platform Overview (Phases 1–13)
 
-A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alerting platform built for a **UniFi UDM Pro Max** (verified against UniFi Network `11.1.61` at `https://172.17.30.1`).
+A full-stack multi-controller network monitoring, diagnostics, inventory, traffic-flow, domain-visibility, and alerting platform built for **UniFi OS / Network** controllers (verified against a live **UniFi UDM Pro Max** running UniFi Network `11.1.61`, plus arbitrary dynamically added controllers).
 
 ---
 
@@ -105,7 +105,12 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
 | `backend/flow_sync.mjs` | Phase 6 `FlowSyncManager` (60s cadence), v2 flow/syslog formatters, health & alert evaluator |
 | `backend/packet_capture.mjs` | Phase 7 capture adapter, SSH feasibility probe, BPF validator, storage/quota/audit manager |
 | `backend/pcap_parser.mjs` | Phase 7 zero-dependency PCAP/PCAPNG binary parser & protocol dissector |
-| `backend/db/sqlite_store.mjs` | SQLite connection, automatic migration runner, all Phase 3–7 queries & writes |
+| `backend/credentials.mjs` | Phase 12 AES-256-GCM envelope cipher, master key resolution (`UNIFI_SECRET_KEY` / auto-persisted `.unifi_master_key`), and secret redaction |
+| `backend/ssrf_policy.mjs` | Phase 12 SSRF URL validator (HTTPS-only, metadata/loopback block, private CIDR allowlist) & per-key probe rate limiter |
+| `backend/device_registry.mjs` | Phase 12 multi-device CRUD, `.env` `ctrl-primary` bootstrap, encrypted secret rotation, connection probing, audit log & preferences |
+| `backend/multi_device_orchestrator.mjs` | Phase 12 per-controller worker isolation (`ScheduledCollector`, `InventorySyncManager`, `FlowSyncManager`, `DnsResolverIngestor`) with bounded concurrency & failure isolation |
+| `backend/public_display.mjs` | Phase 13 public read-only `/display` exposure controls, field allow-list builder, user label masking (`masked`/`alias`/`hostname`), CIDR/token/rate-limit enforcement |
+| `backend/db/sqlite_store.mjs` | SQLite connection, automatic migration runner, all Phase 3–13 queries & writes strictly scoped by `controller_id` |
 
 ### Database Migrations (`backend/db/migrations/`)
 | Migration File | Tables Created |
@@ -115,6 +120,11 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
 | `003_phase5_inventory.sql` (+ `003_phase5_timescaledb.sql`) | `device_inventory`, `device_uplink_map`, `switch_port_state`, `lldp_neighbors`, `network_inventory`, `client_association`, `inventory_change_log`, `inventory_sync_runs` |
 | `004_phase6_flows_alerts.sql` (+ `004_phase6_timescaledb.sql`) | `traffic_flows`, `traffic_flow_stats_snapshots`, `subsystem_health_samples`, `system_log_events`, `alert_rules`, `alert_events`, `flow_sync_runs` |
 | `005_phase7_packets.sql` (+ `005_phase7_timescaledb.sql`) | `packet_capture_sources`, `packet_capture_sessions`, `packet_capture_files`, `packet_capture_stats`, `packet_metadata`, `packet_processing_runs`, `packet_audit_events` |
+| `006_phase8_security.sql` | Security policy cache & audit extensions |
+| `007_custom_app_rules.sql` | `custom_application_rules` domain-to-application mapping overrides |
+| `008_phase10_1_rollups_and_indexes.sql` | `traffic_flow_rollups_hourly`, `client_traffic_hourly` + composite throughput indexes |
+| `009_phase11_domain_visibility.sql` | `domain_observations`, `domain_aggregates`, `client_ip_history`, `unknown_flow_classifications`, `dns_ingestion_runs`, `rule_audit_log` |
+| `010_phase12_multi_device.sql` (+ `010_phase12_multi_device_timescaledb.sql`) | `managed_devices`, `managed_device_secrets`, `managed_device_audit_log`, `user_preferences`, plus `controller_id` partitioning & composite keys/FKs across all Phase 1–11 tables |
 
 ### Docs & Tests
 - **Docs:** `docs/phase6-specification.md`, `docs/runbook.md` *(early Phase 1 Docker/InfluxDB draft)*, `docs/project-overview.md` *(this document)*
@@ -125,6 +135,8 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
   - `phase5_inventory.test.mjs` — Local auth mutex on `401`, capability probing, topology fallback + cycle safety, AP/VLAN move detection, partial failure resilience
   - `phase6_flows.test.mjs` — v2 flow & syslog normalization, flow deduplication, 7d retention & row cap pruning, alert rule firing, Phase 6 HTTP routes
   - `phase7_packets.test.mjs` — PCAP/PCAPNG binary decoding, BPF filter injection guard, capture session lifecycle & RBAC, download lock, dashboard Top Apps/Clients, and WAN bucket investigation
+  - `phase12_multi_device.test.mjs` — AES-256-GCM encryption & redaction, SSRF URL policy & probe rate limits, Registry CRUD/rotation/soft-delete & immutable audit triggers, `001..009 → 010` populated upgrade, and 3-controller overlapping-ID isolation + RBAC + preferences
+  - `phase13_display.test.mjs` — Route Isolation Guard (every registered route outside explicit public allow-list rejects unauthenticated requests with `401`), `DISPLAY_ENABLED=false` `404` kill switch, `405`/CIDR/token/rate-limit/security headers, response allow-list snapshot, privacy modes, AP attribution, controller isolation, and single-flight cache
 
 ---
 
@@ -140,6 +152,8 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
 | **Dashboard Rankings, Investigation & Packets (Phase 7)** | `GET /api/v1/dashboard/top-applications`, `GET /api/v1/dashboard/top-clients`, `GET /api/v1/investigation/traffic`, `GET /api/v1/packets/capabilities`, `GET /api/v1/packets/interfaces`, `GET /api/v1/packets/audit`, `POST /api/v1/packets/import`, `GET / POST /api/v1/packets/sessions`, `GET / DELETE /api/v1/packets/sessions/:id`, `POST /api/v1/packets/sessions/:id/{start,stop}`, `GET /api/v1/packets/sessions/:id/{stats,packets,packets/:packetId,download}` |
 | **Overview Top Usage & Diagnostics Performance (Phases 9.1–10.1)** | `GET /api/v1/overview/top-usage`, `GET /api/v1/overview/top-usage/users/:clientId`, `GET /api/v1/diagnostics/performance` |
 | **Unknown Application Analysis & Website Visibility (Phase 11)** | `GET /api/v1/websites/summary`, `GET /api/v1/websites`, `GET /api/v1/websites/:domain`, `GET /api/v1/websites/:domain/clients`, `GET /api/v1/clients/:clientId/websites`, `POST /api/v1/websites/rules`, `GET /api/v1/traffic/unknown/summary`, `GET /api/v1/traffic/unknown`, `GET /api/v1/diagnostics/domain-visibility` |
+| **Multi-Device Management & Global Selector (Phase 12)** | `GET / POST /api/v1/devices/managed`, `GET / PATCH / DELETE /api/v1/devices/managed/:id`, `PUT /api/v1/devices/managed/:id/credentials`, `POST /api/v1/devices/managed/test-connection`, `POST /api/v1/devices/managed/:id/{test,sync}`, `GET /api/v1/devices/managed/:id/audit`, `GET / PUT /api/v1/users/me/preferences/selected-device` *(all telemetry routes accept `?managedDeviceId=` / `X-Managed-Device-Id`)* |
+| **Public Read-Only Display (Phase 13)** | Explicit public `GET`-only allow-list (`PUBLIC_ROUTE_ALLOWLIST`): `GET /api/public/display/config`, `GET /api/public/display/access-points`, `GET /api/public/display/summary`, `GET /display` *(gated by `DISPLAY_ENABLED`; returns only allow-listed metrics without MACs/IPs/URLs/credentials/domains; ignores session/role headers)* |
 
 ---
 
@@ -167,6 +181,13 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
 | `CAPTURE_SSH_*` / `CAPTURE_SENSOR_*` | Optional key-based SSH `tcpdump` capture host settings | Unconfigured by default |
 | `DNS_RESOLVER_TYPE` / `DNS_RESOLVER_URL` / `DNS_POLL_INTERVAL_SEC` | Optional modular local DNS resolver query log adapter (`adguard`, `pihole`, `generic`) | Disabled when `DNS_RESOLVER_URL` unset |
 | `DOMAIN_OBSERVATION_RETENTION_DAYS` / `CLIENT_IP_HISTORY_RETENTION_DAYS` | Retention windows for domain evidence & client IP history | `30` / `90` days |
+| `UNIFI_SECRET_KEY` / `CREDENTIAL_ENCRYPTION_KEY` | 32-byte AES-256-GCM encryption key for `managed_device_secrets` | Auto-generated in `data/.unifi_master_key` when unset (`0600`) |
+| `UNIFI_REQUIRE_SECRET_KEY` | Fail closed on startup if explicit env encryption key is absent | `false` |
+| `UNIFI_ALLOWED_CONTROLLER_CIDRS` / `UNIFI_ALLOWED_CONTROLLER_HOSTS` | SSRF allowlists beyond RFC1918 CIDRs for managed controller URLs | Empty (RFC1918 + HTTPS enforced by default) |
+| `DISPLAY_ENABLED` | Kill switch for `/display` & `/api/public/display/*` (`404` when `false`) | `false` |
+| `DISPLAY_ALLOWED_DEVICE_IDS` / `DISPLAY_DEFAULT_DEVICE_ID` | Display-enabled managed controller allowlist and default controller ID | Empty / `none` |
+| `DISPLAY_ALLOWED_NETWORKS` / `DISPLAY_ACCESS_TOKEN` | Optional source IP/CIDR restriction and optional `?key=` shared secret | Empty (off) |
+| `DISPLAY_USER_LABEL_MODE` / `DISPLAY_SHOW_USERS` | Server-side label privacy (`masked` \| `alias` \| `hostname`) & toggle for User Ranking | `masked` / `true` |
 
 ### Commands
 - **Start Backend:** `node backend/server.mjs`
@@ -201,19 +222,52 @@ A full-stack network monitoring, diagnostics, inventory, traffic-flow, and alert
   - Added chunked background domain-visibility backfill and `/api/v1/websites/*`, `/api/v1/traffic/unknown*`, `/api/v1/clients/:clientId/websites`, and `/api/v1/diagnostics/domain-visibility` endpoints enforcing Investigator/Administrator access on per-client & rule-promotion endpoints.
 - **Frontend Views (`WebsitesDomainsPage.tsx`, `DomainDetailPage.tsx`, `ClientWebsitesPage.tsx`, `ClientTrafficDetailsPage.tsx`):** Added **Websites & Domains** (`/investigation/websites`) under Investigation with Observed Domains, Unknown Reason Analysis, and Source Health & Coverage tabs, Domain Detail (`/investigation/websites/:domain`) with evidence timeline and Promote to Application workflow, and Client Website History (`/clients/:clientId/websites`) linked from Client Traffic Details.
 
+### Phase 12 — Multi-Device UniFi Management & Global Device Selector
+- **Schema & Safe Upgrade (`010_phase12_multi_device.sql`, `docs/phase12-specification.md`):** Introduced `managed_devices`, `managed_device_secrets`, immutable `managed_device_audit_log`, and `user_preferences`, while rebuilding/altering all Phase 1–11 historical, inventory, flow, packet, and domain-visibility tables to partition every row by `controller_id` (backfilling existing single-controller data to `'ctrl-primary'` cleanly without losing rows or foreign key integrity).
+- **Backend Security, Registry & Orchestration (`credentials.mjs`, `ssrf_policy.mjs`, `device_registry.mjs`, `multi_device_orchestrator.mjs`, `server.mjs`):**
+  - Idempotent `.env` bootstrap registers `ctrl-primary` automatically on startup without overwriting later UI edits, while encrypting `api_key` and `local_pass` using AES-256-GCM and never returning secret material to HTTP clients or logs.
+  - Enforces HTTPS-only controller URLs, blocks cloud metadata (`169.254.169.254`), loopback, and unapproved destinations via `assertSafeControllerUrl`, rate-limits connection probes, and restricts all device mutations to `administrator` (`403` for non-admins).
+  - Isolates background collectors (`ScheduledCollector`, `InventorySyncManager`, `FlowSyncManager`, `DnsResolverIngestor`) per enabled controller with bounded concurrency (`Semaphore(3)`), hot-reloading on edits/key rotations/soft-deletes so an unreachable peer degrades independently without halting healthy controllers.
+  - Strict API isolation: `resolveManagedDeviceContext` resolves `managedDeviceId` / `X-Managed-Device-Id`, persists/reads per-role preferences, prefixes cache entries with `ctrl=${controllerId}`, and rejects nonexistent or disabled controller IDs cleanly without silently querying across controllers.
+- **Frontend Global Selector & Device Management (`TopBar.tsx`, `useGlobalFilters.tsx`, `DeviceManagementPage.tsx`):**
+  - Added the accessible **Managed UniFi Controller** dropdown in the Top Bar with live connection health status, React Query cache isolation (`queryKey` scoping + `cancelQueries`/`removeQueries` + stale `siteId`/entity selection reset on switch), and `localStorage`/server preference persistence.
+  - Added **Device Management** (`/admin/devices`) for administrators with dynamic KPI cards, Add Controller + pre-save Connection Probe, Edit configuration, empty-input Key Rotation, manual Sync trigger, soft Remove preserving historical telemetry under `controller_id`, and immutable Audit Log inspection.
+
+### Phase 13 — Public Read-Only Display Dashboard (`/display`)
+- **Explicit Public Route Allow-List & Route Isolation (`public_display.mjs`, `server.mjs`, `vite.config.ts`):**
+  - Enforces fail-closed `401 Authentication required` on every `/api/v1/*` route outside `PUBLIC_ROUTE_ALLOWLIST` (`/api/public/display/config`, `/api/public/display/access-points`, `/api/public/display/summary`, `/display`), permanently guarded by the `Route Isolation Guard` backend test.
+  - Public endpoints reject non-`GET` methods (`405`), enforce rate limiting (`60 req/min/IP` with `429 Retry-After`), ignore cookies/session headers, set strict security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex, nofollow`, `Cross-Origin-Resource-Policy: same-origin`, `X-Frame-Options: DENY` / CSP), and return `404 Display unavailable` by default (`DISPLAY_ENABLED=false`).
+- **Response Allow-List, Privacy & Access Point Attribution (`overview_top_usage.mjs`, `public_display.mjs`):**
+  - Reuses `OverviewTopUsageService` internally with a `15s` single-flight `ResponseCache` (zero live UniFi calls from public endpoints), constructing fresh objects copying ONLY allow-listed fields (`applications[]`, `users[]`, `totals`, `counts`, `scope`, `generated_at`, `last_updated_at`, `data_age_seconds`, `resolution`) and never exposing MAC addresses, IPs, URLs, credentials, site IDs, domains, or alerts.
+  - Supports server-side user masking (`masked` e.g. `ayu••••top`, daily-stable `alias` e.g. `Device 07`, `hostname` still excluding raw IPs/MACs, or `DISPLAY_SHOW_USERS=false`).
+  - Dynamically lists Access Points (`id`, `label` only) and attributes client traffic using the controller's latest `client_association` snapshot: wired clients and unknown-AP clients appear under **All Access Points** only and are excluded from single-AP views.
+- **Standalone Wall-Display UI (`PublicDisplayPage.tsx`, `router.tsx`, `public-display-client.ts`):**
+  - Mounted outside `AppShell` without sidebar, TopBar, navigation, or any `/api/v1/*` calls, and intentionally omits **Application Usage Over Time (MB)** / all time-series charts.
+  - Supports `?device=`, `?ap=`, `?range=1h|6h|24h|7d`, `?refresh=15..300`, `?theme=dark|light`, `?kiosk=1`, and `?key=`; renders side-by-side **Application Ranking** and **User Ranking (Download vs Upload)** on wide screens (`1080p`/`4K` no-scroll fit, paired `MB`/`GB` scaling with decimal `1 MB = 1,000,000 bytes`), stacking cleanly on narrow screens; handles jittered non-overlapping refresh, stale (`> 3× refresh`), exponential error backoff up to 5m, AP disappearance fallback, fullscreen + Wake Lock, cursor auto-hide, subtle dark-mode burn-in shift, build-version reload, and quiet-hour daily soft reload.
+
+### Phase 14 — Display Dashboard Visual Enhancement & Access Point Slideshow (`/display`)
+- **Local Brand & Hospital Application Icons (`DisplayIcons.tsx`, `frontend/src/assets/eyesmart-emr.png`):**
+  - Renders bundled `eyesmart-emr.png` for **EyeSmart EMR** (`sceh.eyesmartemr.in`) and crisp local SVG brand/protocol badges (`YouTube`, `Google`, `Google Play`, `Gmail`, `Microsoft 365`, `Microsoft Teams`, `Windows Update`, `WhatsApp`, `Instagram`, `Facebook`, `Snapchat`, `Pinterest`, `Netflix`, `Amazon Video`, `Zoom`, `Apple`, `ChatGPT`, `GitHub`, `Docker`, `Adobe`, `DICOM/PACS`, `TLS`, `QUIC`, `SMB`, `SSH`, `DNS`, `HTTP`, and neutral unknown fallback) with zero external icon CDN requests and an in-memory match cache (`APP_ICON_CACHE`).
+- **Device-Type Classification & Icons (`public_display.mjs`, `display.ts`, `DisplayIcons.tsx`):**
+  - Classifies each active client into a safe allow-listed `device_type` (`desktop | laptop | smartphone | tablet | smart_tv | printer | server | network_device | unknown`) from normalized hostname/role signals without exposing MACs, IPs, OS banners, or vendor strings, defaulting unidentifiable or IP-only names to `unknown` without guessing.
+- **Complete Unwrapped Names (`PublicDisplayPage.tsx`):**
+  - Removes CSS truncation ellipses on Application Ranking and User Ranking labels (`break-words whitespace-normal` + `title` tooltips) while keeping numeric totals, shares, and Download/Upload figures cleanly aligned.
+- **Ayushman ↔ Gen-Reg Slideshow & React Query Coordination (`PublicDisplayPage.tsx`):**
+  - Automatically alternates between dynamic **Ayushman** and **Gen-Reg** Access Points at a configurable interval (default `30s`, `?slideInterval=15..300`, `localStorage` persistence `unifi_display_slideshow_pref_v1`) with prominent Current Access Point display in header & summary strip, countdown indicator, smooth opacity transition, `Pause`/`Resume`/`Previous`/`Next`/`Auto` controls (hidden in `?kiosk=1`), single-AP/no-AP fallback notices, manual `?ap=` precedence, and non-overlapping `useQuery` caching (`queryKey` per controller, AP, range).
+
 ---
 
 - **Run All Backend Tests:**
   ```powershell
-  Get-ChildItem -Name backend/tests/*.test.mjs | ForEach-Object { node --test "backend/tests/$_" }
+  node --test backend/tests/*.test.mjs
   ```
 - **Build & Test Frontend:**
   ```powershell
   cd frontend
-  npm.cmd run build
-  npm.cmd test
+  npx.cmd tsc -b; npm.cmd run build; npm.cmd test
   ```
 
 ### Latest Verified Test & Live Status
-- **Backend tests:** 33/33 passing across all 10 suites (`phase11_domain_visibility.test.mjs` includes normalization, DHCP IP history ambiguity, evidence precedence, DNS ingestor fixtures, Unknown taxonomy, RBAC, immutable audit triggers, retention, and populated `008`→`009` DB migration).
-- **Frontend build & tests:** `tsc -b && vite build` clean; 51/51 tests passing across all 6 Vitest files (`app.test.tsx`, `navigation.test.tsx`, `phase9_1_scroll_perf.test.tsx`, `phase10.test.tsx`, `phase10_1_overview.test.tsx`, `phase11_domain_visibility.test.tsx`).
+- **Backend tests:** 42/42 passing across all test suites (including `phase13_display.test.mjs`: Route Isolation Guard across all registered protected routes, kill switch, headers, response allow-list + `device_type`, privacy modes, AP attribution, controller isolation, rate limiting, and single-flight cache).
+- **Frontend build & tests:** `tsc -b && vite build` clean; 62/62 tests passing across all 9 Vitest suites (`app.test.tsx`, `navigation.test.tsx`, `phase9_1_scroll_perf.test.tsx`, `phase10.test.tsx`, `phase10_1_overview.test.tsx`, `phase11_domain_visibility.test.tsx`, `phase12_multi_device.test.tsx`, `phase13_display.test.tsx`, `phase14_display.test.tsx`).
+- **Known Limitations:** `010_phase12_multi_device_timescaledb.sql` is a schema mirror not executed against a live TimescaleDB instance; device-type badges rely on hostname/inventory metadata and intentionally classify opaque/IP-only hostnames as `unknown` rather than guessing; 24-hour continuous kiosk soak behavior uses bounded React Query cache + jittered polling + daily quiet-hour soft reload and was verified with unit/timer tests rather than a multi-hour wall-clock run.

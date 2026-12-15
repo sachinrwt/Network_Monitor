@@ -66,6 +66,7 @@ export function normalizeDnsQueryRecord(raw, { sourceName = "dns_resolver_adapte
 export class DnsResolverIngestor {
   constructor({
     store,
+    controllerId = "ctrl-primary",
     resolverUrl = "",
     resolverType = "adguard",
     username = "",
@@ -77,6 +78,7 @@ export class DnsResolverIngestor {
     now = () => new Date(),
   }) {
     this.store = store;
+    this.controllerId = controllerId;
     this.resolverUrl = String(resolverUrl || "").trim();
     this.resolverType = String(resolverType || "adguard").toLowerCase();
     this.username = String(username || "");
@@ -129,9 +131,9 @@ export class DnsResolverIngestor {
 
     const runId = this.store.db
       .prepare(
-        "INSERT INTO dns_ingestion_runs (source_name, started_at_utc, status) VALUES (?, ?, 'running')"
+        "INSERT INTO dns_ingestion_runs (controller_id, source_name, started_at_utc, status) VALUES (?, ?, ?, 'running')"
       )
-      .run(this.resolverType, startedAt).lastInsertRowid;
+      .run(this.controllerId, this.resolverType, startedAt).lastInsertRowid;
 
     try {
       const headers = { Accept: "application/json" };
@@ -165,12 +167,12 @@ export class DnsResolverIngestor {
 
       const insertStmt = this.store.db.prepare(`
         INSERT OR IGNORE INTO domain_observations
-          (observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
+          (controller_id, observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
            observed_at_utc, client_id, client_mac, src_ip, dst_ip, dst_port, protocol,
            site_id, vlan_id, network_name, dns_qtype, dns_rcode, dns_answers_json,
            dns_ttl_sec, tls_version, flow_id, confidence, is_ambiguous, ambiguity_domains_json,
            rx_bytes, tx_bytes, decoder_version, created_at_utc)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 53, 'DNS', ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, 0, 0, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 53, 'DNS', ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, ?, ?, NULL, 0, 0, ?, ?)
       `);
 
       const nowIso = this.now().toISOString();
@@ -188,9 +190,11 @@ export class DnsResolverIngestor {
           const resolvedClient = resolveClientByIpAtTime(this.store.db, {
             ip: norm.src_ip,
             siteId: norm.site_id,
+            controllerId: this.controllerId,
             observedAtIso: norm.observed_at_utc,
           });
           const res = insertStmt.run(
+            this.controllerId,
             norm.observation_id,
             norm.normalized_domain,
             norm.raw_domain,

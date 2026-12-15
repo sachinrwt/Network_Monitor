@@ -355,12 +355,13 @@ test("Historical API endpoints validate ranges, handle empty periods, and return
   const base = `http://127.0.0.1:${addr.port}`;
 
   try {
+    const authHeaders = { "X-User-Role": "administrator" };
     // Invalid range returns 400
-    const badRange = await fetch(`${base}/api/v1/history/wan?range=999d`);
+    const badRange = await fetch(`${base}/api/v1/history/wan?range=999d`, { headers: authHeaders });
     assert.equal(badRange.status, 400);
 
     // Empty period returns empty array and source=not_collected (never zero-filled)
-    const emptyWan = await fetch(`${base}/api/v1/history/wan?range=1h`);
+    const emptyWan = await fetch(`${base}/api/v1/history/wan?range=1h`, { headers: authHeaders });
     assert.equal(emptyWan.status, 200);
     const emptyJson = await emptyWan.json();
     assert.deepEqual(emptyJson.data, []);
@@ -393,11 +394,11 @@ test("Historical API endpoints validate ranges, handle empty periods, and return
     );
     store.finishCollectionRun(runId, { status: "success", recordsInserted: 1 });
 
-    const ov = await (await fetch(`${base}/api/v1/history/overview?range=1h&siteId=s1`)).json();
+    const ov = await (await fetch(`${base}/api/v1/history/overview?range=1h&siteId=s1`, { headers: authHeaders })).json();
     assert.equal(ov.data.summary.wan.avg_rx_bps, 2_000_000);
     assert.equal(ov.data.wan_series.length, 1);
 
-    const col = await (await fetch(`${base}/api/v1/diagnostics/collector`)).json();
+    const col = await (await fetch(`${base}/api/v1/diagnostics/collector`, { headers: authHeaders })).json();
     assert.equal(col.data.recent_runs.length, 1);
 
     assert.throws(() => resolveTimeWindow({ from: "not-a-date" }), /Invalid 'from'/);

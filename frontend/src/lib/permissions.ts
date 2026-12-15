@@ -17,6 +17,7 @@ export type Permission =
   | "manage_alerts"
   | "manage_capture_policy"
   | "manage_users"
+  | "manage_devices"
   | "view_audit";
 
 export const ROLE_LABELS: Record<Role, string> = {
@@ -53,6 +54,7 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
     "view_dns_metadata",
     "manage_capture_policy",
     "manage_users",
+    "manage_devices",
     "view_audit",
     // Note: per spec Sec. 9, Administrator has no automatic blanket permission to inspect packet payloads.
   ],

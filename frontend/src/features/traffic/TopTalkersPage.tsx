@@ -15,13 +15,14 @@ import type { HistoryRange } from "@/types/network";
 const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 
 export function TopTalkersPage() {
-  const { siteId } = useGlobalFilters();
+  const { siteId, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [direction, setDirection] = useState<"both" | "rx" | "tx">("both");
 
   const query = useQuery({
-    queryKey: ["top-talkers", range, siteId, direction],
+    queryKey: ["top-talkers", managedDeviceId, range, siteId, direction],
     queryFn: () => apiClient.getTopTalkers(range, siteId, direction),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

@@ -18,7 +18,7 @@ import { canViewTopUsageUsers } from "@/lib/permissions";
 export function ClientWebsitesPage() {
   const { clientId = "" } = useParams<{ clientId: string }>();
   const decodedId = decodeURIComponent(clientId);
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -28,7 +28,7 @@ export function ClientWebsitesPage() {
   const page = Math.max(1, Number(searchParams.get("page") || "1") || 1);
 
   const query = useQuery({
-    queryKey: ["client-websites", decodedId, range, siteId, evidenceType, page],
+    queryKey: ["client-websites", managedDeviceId, decodedId, range, siteId, evidenceType, page],
     queryFn: () =>
       apiClient.getClientWebsites(decodedId, {
         range,
@@ -38,7 +38,7 @@ export function ClientWebsitesPage() {
         pageSize: 25,
       }),
     placeholderData: keepPreviousData,
-    enabled: canView && Boolean(decodedId),
+    enabled: canView && Boolean(managedDeviceId) && Boolean(decodedId),
   });
 
   if (!canView) {

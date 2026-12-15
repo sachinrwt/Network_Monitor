@@ -25,14 +25,15 @@ const REPORT_TYPES = [
 ];
 
 export function ReportsPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [reportType, setReportType] = useState("top_traffic");
   const [reportRange, setReportRange] = useState<HistoryRange>("24h");
   const [exportErr, setExportErr] = useState<string | null>(null);
 
   const query = useQuery({
-    queryKey: ["report-preview", reportType, reportRange, siteId],
+    queryKey: ["report-preview", managedDeviceId, reportType, reportRange, siteId],
     queryFn: () => apiClient.generateReport(reportType, reportRange, siteId),
+    enabled: Boolean(managedDeviceId),
   });
 
   if (query.isError) {

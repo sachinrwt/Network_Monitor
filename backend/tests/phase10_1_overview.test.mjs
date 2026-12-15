@@ -282,7 +282,11 @@ test("Phase 10.1 Overview Top Usage serves rankings, Other rollup, RBAC enforcem
       assert.equal(badLimit.status, 400);
 
       // 6. Diagnostics exposes flow coverage, ingest rate, retention math, and rollup counts
-      const diag = await (await fetch(`${base}/api/v1/diagnostics/flows`)).json();
+      const diag = await (
+        await fetch(`${base}/api/v1/diagnostics/flows`, {
+          headers: { "X-User-Role": "investigator" },
+        })
+      ).json();
       assert.equal(diag.data.total_flows, 12);
       assert.ok(diag.data.hourly_rollup_rows >= 2);
       assert.ok(diag.data.client_hourly_rows >= 2);

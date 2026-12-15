@@ -1,13 +1,16 @@
 import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/components/layout/AppShell";
 import { DataQualityBanner, ErrorState } from "@/components/status/StatusBadges";
+import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
 import type { SwitchPortRow } from "@/types/network";
 
 export function PortIntelligencePage() {
+  const { managedDeviceId } = useGlobalFilters();
   const query = useQuery({
-    queryKey: ["inventory-ports"],
+    queryKey: ["inventory-ports", managedDeviceId],
     queryFn: () => apiClient.getInventoryPorts(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

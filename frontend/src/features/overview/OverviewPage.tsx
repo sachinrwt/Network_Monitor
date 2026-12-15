@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, FileSearch, X } from "lucide-react";
 import { Link } from "react-router-dom";
@@ -18,37 +18,45 @@ import { formatBitsPerSec, formatBytes, formatTimestamp } from "@/lib/formatters
 import type { ThroughputPoint } from "@/types/network";
 
 export function OverviewPage() {
-  const { range, siteId, useUtc, darkMode } = useGlobalFilters();
+  const { range, siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const { can } = useAuth();
   const [selectedPoint, setSelectedPoint] = useState<ThroughputPoint | null>(null);
 
+  useEffect(() => {
+    setSelectedPoint(null);
+  }, [managedDeviceId]);
+
   const overviewQuery = useQuery({
-    queryKey: ["overview", range, siteId],
+    queryKey: ["overview", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getOverview(range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: range === "live" ? 5_000 : 30_000,
   });
 
   const tsQuery = useQuery({
-    queryKey: ["timeseries", range, siteId],
+    queryKey: ["timeseries", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getTimeseries(range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: range === "live" ? 2_000 : 30_000,
   });
 
   const topAppsQuery = useQuery({
-    queryKey: ["dashboard-top-apps", range, siteId],
+    queryKey: ["dashboard-top-apps", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getDashboardTopApplications(range, siteId, "total_bytes", 5),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: range === "live" ? 15_000 : 30_000,
   });
 
   const topClientsQuery = useQuery({
-    queryKey: ["dashboard-top-clients", range, siteId],
+    queryKey: ["dashboard-top-clients", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getDashboardTopClients(range, siteId, "total_bytes", 5),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: range === "live" ? 15_000 : 30_000,
   });
 
   const tsInterval = tsQuery.data?.meta.interval ?? "30s";
   const investigationQuery = useQuery({
-    queryKey: ["overview-bucket-investigation", siteId, selectedPoint?.timestamp, tsInterval],
+    queryKey: ["overview-bucket-investigation", managedDeviceId, siteId, selectedPoint?.timestamp, tsInterval],
     queryFn: () =>
       apiClient.getTrafficInvestigation({
         siteId,

@@ -9,17 +9,19 @@ import { formatBytesToMb, formatTimestamp } from "@/lib/formatters";
 import { DIAGNOSTICS_SECTION_TABS } from "@/lib/navigation";
 
 export function TrafficDiagnosticsPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
 
   const query = useQuery({
-    queryKey: ["traffic-diagnostics", siteId],
+    queryKey: ["traffic-diagnostics", managedDeviceId, siteId],
     queryFn: () => apiClient.getTrafficDiagnostics(siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 
   const flowDiagQuery = useQuery({
-    queryKey: ["flow-diagnostics"],
+    queryKey: ["flow-diagnostics", managedDeviceId],
     queryFn: () => apiClient.getFlowDiagnostics(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

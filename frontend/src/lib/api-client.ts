@@ -33,6 +33,10 @@ import type {
   PerformanceDiagnosticsResponse,
   PromoteDomainRuleResponse,
   ProtocolBreakdownResponse,
+  ManagedDevice,
+  ManagedDeviceAuditRow,
+  ManagedDeviceConnectionTestResult,
+  ManagedDeviceSyncResult,
   UnknownTrafficFlowsResponse,
   UnknownTrafficSummaryResponse,
   WebsiteClientsResponse,
@@ -87,6 +91,16 @@ import {
   getMockUnknownTrafficSummary,
   getMockUnknownTrafficFlows,
   getMockDomainVisibilityDiagnostics,
+  getMockManagedDevices,
+  getMockSelectedDevicePreference,
+  setMockSelectedDevicePreference,
+  createMockManagedDevice,
+  updateMockManagedDevice,
+  replaceMockManagedCredential,
+  testMockManagedConnection,
+  syncMockManagedDevice,
+  deactivateMockManagedDevice,
+  getMockManagedDeviceAudit,
   getMockProtocolBreakdown,
   getMockReport,
   getMockSecurityPosture,
@@ -123,17 +137,49 @@ let currentAuthHeaders: { role: string; actor: string } = {
   actor: "netops@hospital.local",
 };
 
+let currentManagedDeviceId: string | null = null;
+
 export function setClientAuthHeaders(role: string, actor: string) {
   currentAuthHeaders = { role, actor };
 }
 
-async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+export function setClientManagedDeviceId(id: string | null) {
+  currentManagedDeviceId = id && id.trim() ? id.trim() : null;
+}
+
+export function getClientManagedDeviceId(): string | null {
+  return currentManagedDeviceId;
+}
+
+function appendManagedDeviceQuery(path: string, deviceId: string | null): string {
+  if (!deviceId) return path;
+  const [pathname, rawQuery = ""] = path.split("?");
+  const qs = new URLSearchParams(rawQuery);
+  if (!qs.has("managedDeviceId")) {
+    qs.set("managedDeviceId", deviceId);
+  }
+  const queryStr = qs.toString();
+  return queryStr ? `${pathname}?${queryStr}` : pathname;
+}
+
+async function fetchJson<T>(
+  path: string,
+  init?: RequestInit,
+  options: { scope?: "device" | "global"; managedDeviceId?: string | null } = {}
+): Promise<T> {
+  const scope = options.scope ?? "device";
+  const effectiveDeviceId =
+    scope === "device" ? (options.managedDeviceId ?? currentManagedDeviceId) : null;
+  const targetPath =
+    scope === "device" ? appendManagedDeviceQuery(path, effectiveDeviceId) : path;
+
+  const res = await fetch(`${API_BASE}${targetPath}`, {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
       "X-User-Role": currentAuthHeaders.role,
       "X-Actor-Name": currentAuthHeaders.actor,
+      ...(effectiveDeviceId ? { "X-Managed-Device-Id": effectiveDeviceId } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
@@ -162,7 +208,7 @@ export const apiClient = {
   async getOverview(range: TimeRangePreset, siteId: string): Promise<ApiResponse<OverviewSummary>> {
     if (USE_MOCKS) {
       return {
-        data: getMockOverview(siteId),
+        data: getMockOverview(siteId, currentManagedDeviceId),
         meta: buildMeta("unifi_poller + zeek", range),
       };
     }
@@ -998,6 +1044,7 @@ export const apiClient = {
       return { data: MOCK_CAPTURE_SESSIONS[0], meta: buildMeta("pcap_import", "15m") };
     }
     const qs = new URLSearchParams({ siteId, filename: file.name });
+    if (currentManagedDeviceId) qs.set("managedDeviceId", currentManagedDeviceId);
     const res = await fetch(`${API_BASE}/packets/import?${qs.toString()}`, {
       method: "POST",
       credentials: "include",
@@ -1006,6 +1053,7 @@ export const apiClient = {
         "X-User-Role": currentAuthHeaders.role,
         "X-Actor-Name": currentAuthHeaders.actor,
         "X-Capture-Filename": file.name,
+        ...(currentManagedDeviceId ? { "X-Managed-Device-Id": currentManagedDeviceId } : {}),
       },
       body: await file.arrayBuffer(),
     });
@@ -1081,11 +1129,15 @@ export const apiClient = {
 
   async downloadSessionCapture(sessionId: string, filename = `${sessionId}.pcap`): Promise<void> {
     if (USE_MOCKS) return;
-    const res = await fetch(`${API_BASE}/packets/sessions/${encodeURIComponent(sessionId)}/download`, {
+    const qs = new URLSearchParams();
+    if (currentManagedDeviceId) qs.set("managedDeviceId", currentManagedDeviceId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const res = await fetch(`${API_BASE}/packets/sessions/${encodeURIComponent(sessionId)}/download${suffix}`, {
       credentials: "include",
       headers: {
         "X-User-Role": currentAuthHeaders.role,
         "X-Actor-Name": currentAuthHeaders.actor,
+        ...(currentManagedDeviceId ? { "X-Managed-Device-Id": currentManagedDeviceId } : {}),
       },
     });
     if (!res.ok) {
@@ -1179,8 +1231,14 @@ export const apiClient = {
   async downloadReportCsv(type: string, range: HistoryRange, siteId: string): Promise<void> {
     if (USE_MOCKS) return;
     const qs = new URLSearchParams({ type, range, siteId, format: "csv" });
+    if (currentManagedDeviceId) qs.set("managedDeviceId", currentManagedDeviceId);
     const res = await fetch(`${API_BASE}/reports/generate?${qs.toString()}`, {
       credentials: "include",
+      headers: {
+        "X-User-Role": currentAuthHeaders.role,
+        "X-Actor-Name": currentAuthHeaders.actor,
+        ...(currentManagedDeviceId ? { "X-Managed-Device-Id": currentManagedDeviceId } : {}),
+      },
     });
     if (!res.ok) throw new Error(`API ${res.status}: Failed to generate CSV report`);
     const blob = await res.blob();
@@ -1198,7 +1256,7 @@ export const apiClient = {
     if (USE_MOCKS) {
       return { data: getMockAdminOverview(), meta: buildMeta("system_governance", "24h") };
     }
-    return fetchJson("/admin/overview");
+    return fetchJson("/admin/overview", undefined, { scope: "global" });
   },
 
   async getOverviewTopUsage(params: {
@@ -1284,7 +1342,219 @@ export const apiClient = {
         meta: buildMeta("server_timing", "1h"),
       };
     }
-    return fetchJson<ApiResponse<PerformanceDiagnosticsResponse>>("/diagnostics/performance");
+    return fetchJson<ApiResponse<PerformanceDiagnosticsResponse>>("/diagnostics/performance", undefined, {
+      scope: "global",
+    });
+  },
+
+  // ---- Phase 12: Multi-Device Registry & Preference APIs (Global Scope) ----
+
+  async getManagedDevices(includeDisabled = true): Promise<ApiResponse<ManagedDevice[]>> {
+    if (USE_MOCKS) {
+      const m = getMockManagedDevices(includeDisabled);
+      return {
+        data: m.devices,
+        meta: {
+          ...buildMeta("managed_devices", "1h"),
+          default_device_id: m.defaultDeviceId,
+          selected_device_id: m.selectedDeviceId,
+        },
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDevice[]>>(
+      `/devices/managed?includeDisabled=${includeDisabled ? "true" : "false"}`,
+      undefined,
+      { scope: "global" }
+    );
+  },
+
+  async createManagedDevice(payload: {
+    id?: string;
+    name: string;
+    description?: string | null;
+    base_url: string;
+    api_key: string;
+    site_id?: string;
+    local_base_url?: string | null;
+    local_user?: string | null;
+    local_pass?: string | null;
+    verify_tls?: boolean | string;
+    enabled?: boolean;
+    is_default?: boolean;
+  }): Promise<ApiResponse<ManagedDevice>> {
+    if (USE_MOCKS) {
+      return {
+        data: createMockManagedDevice(payload),
+        meta: buildMeta("managed_devices", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDevice>>(
+      "/devices/managed",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      { scope: "global" }
+    );
+  },
+
+  async updateManagedDevice(
+    id: string,
+    patch: Partial<{
+      name: string;
+      description: string | null;
+      base_url: string;
+      site_id: string;
+      local_base_url: string | null;
+      local_user: string | null;
+      verify_tls: boolean | string;
+      enabled: boolean;
+      is_default: boolean;
+    }>
+  ): Promise<ApiResponse<ManagedDevice>> {
+    if (USE_MOCKS) {
+      return {
+        data: updateMockManagedDevice(id, patch),
+        meta: buildMeta("managed_devices", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDevice>>(
+      `/devices/managed/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      },
+      { scope: "global" }
+    );
+  },
+
+  async replaceManagedDeviceCredential(
+    id: string,
+    creds: { api_key?: string; local_user?: string | null; local_pass?: string }
+  ): Promise<ApiResponse<ManagedDevice>> {
+    if (USE_MOCKS) {
+      return {
+        data: replaceMockManagedCredential(id),
+        meta: buildMeta("managed_devices", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDevice>>(
+      `/devices/managed/${encodeURIComponent(id)}/credential`,
+      {
+        method: "PUT",
+        body: JSON.stringify(creds),
+      },
+      { scope: "global" }
+    );
+  },
+
+  async testManagedDeviceConnection(params: {
+    id?: string;
+    base_url?: string;
+    api_key?: string;
+    verify_tls?: boolean | string;
+  }): Promise<ApiResponse<ManagedDeviceConnectionTestResult>> {
+    if (USE_MOCKS) {
+      return {
+        data: testMockManagedConnection(params.id),
+        meta: buildMeta("managed_device_probe", "1h"),
+      };
+    }
+    if (params.id) {
+      return fetchJson<ApiResponse<ManagedDeviceConnectionTestResult>>(
+        `/devices/managed/${encodeURIComponent(params.id)}/test`,
+        { method: "POST", body: JSON.stringify({}) },
+        { scope: "global" }
+      );
+    }
+    return fetchJson<ApiResponse<ManagedDeviceConnectionTestResult>>(
+      "/devices/managed/test",
+      { method: "POST", body: JSON.stringify(params) },
+      { scope: "global" }
+    );
+  },
+
+  async syncManagedDevice(id: string): Promise<ApiResponse<ManagedDeviceSyncResult>> {
+    if (USE_MOCKS) {
+      return {
+        data: syncMockManagedDevice(id),
+        meta: buildMeta("multi_device_orchestrator", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDeviceSyncResult>>(
+      `/devices/managed/${encodeURIComponent(id)}/sync`,
+      { method: "POST", body: JSON.stringify({}) },
+      { scope: "global" }
+    );
+  },
+
+  async deactivateManagedDevice(
+    id: string,
+    replacementDeviceId?: string
+  ): Promise<ApiResponse<{ deactivated: boolean; id: string }>> {
+    if (USE_MOCKS) {
+      return {
+        data: deactivateMockManagedDevice(id),
+        meta: buildMeta("managed_devices", "1h"),
+      };
+    }
+    const qs = replacementDeviceId
+      ? `?replacementDeviceId=${encodeURIComponent(replacementDeviceId)}`
+      : "";
+    return fetchJson<ApiResponse<{ deactivated: boolean; id: string }>>(
+      `/devices/managed/${encodeURIComponent(id)}${qs}`,
+      { method: "DELETE" },
+      { scope: "global" }
+    );
+  },
+
+  async getManagedDeviceAudit(id: string, limit = 50): Promise<ApiResponse<ManagedDeviceAuditRow[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: getMockManagedDeviceAudit(id),
+        meta: buildMeta("managed_device_audit_log", "1h"),
+      };
+    }
+    return fetchJson<ApiResponse<ManagedDeviceAuditRow[]>>(
+      `/devices/managed/${encodeURIComponent(id)}/audit?limit=${limit}`,
+      undefined,
+      { scope: "global" }
+    );
+  },
+
+  async getSelectedDevicePreference(): Promise<
+    ApiResponse<{ selected_device_id: string | null; saved_device_id: string | null }>
+  > {
+    if (USE_MOCKS) {
+      return {
+        data: getMockSelectedDevicePreference(),
+        meta: buildMeta("user_preferences", "1h"),
+      };
+    }
+    return fetchJson(
+      "/users/me/preferences/selected-device",
+      undefined,
+      { scope: "global" }
+    );
+  },
+
+  async setSelectedDevicePreference(
+    controllerId: string
+  ): Promise<ApiResponse<{ selected_device_id: string }>> {
+    if (USE_MOCKS) {
+      return {
+        data: setMockSelectedDevicePreference(controllerId),
+        meta: buildMeta("user_preferences", "1h"),
+      };
+    }
+    return fetchJson(
+      "/users/me/preferences/selected-device",
+      {
+        method: "PUT",
+        body: JSON.stringify({ controller_id: controllerId }),
+      },
+      { scope: "global" }
+    );
   },
 
   async getWebsitesSummary(params: { range?: string; siteId?: string }): Promise<ApiResponse<WebsitesSummaryResponse>> {

@@ -164,34 +164,35 @@ test("Phase 8 HTTP endpoints serve Security Posture, Protocols, DNS/TLS, Convers
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${srv.address().port}`;
 
+    const authHeaders = { "X-User-Role": "administrator" };
     try {
-      const posture = await (await fetch(`${base}/api/v1/security/posture?range=24h`)).json();
+      const posture = await (await fetch(`${base}/api/v1/security/posture?range=24h`, { headers: authHeaders })).json();
       assert.equal(posture.data.summary.total_policies, 1);
       assert.equal(posture.data.summary.blocked_flows, 1);
       assert.equal(posture.data.blocked_by_policy[0].policy_name, "Block External DNS");
       assert.equal(posture.data.security_events.length, 1);
 
-      const protocols = await (await fetch(`${base}/api/v1/traffic/protocols?range=24h`)).json();
+      const protocols = await (await fetch(`${base}/api/v1/traffic/protocols?range=24h`, { headers: authHeaders })).json();
       assert.equal(protocols.data.available, true);
       assert.equal(protocols.data.items.length, 2);
 
-      const dnsTls = await (await fetch(`${base}/api/v1/investigation/dns-tls?range=24h`)).json();
+      const dnsTls = await (await fetch(`${base}/api/v1/investigation/dns-tls?range=24h`, { headers: authHeaders })).json();
       assert.equal(dnsTls.data.flow_domains.length, 2);
       assert.equal(dnsTls.data.packet_dns_tls.length, 1);
       assert.match(dnsTls.data.packet_dns_tls[0].info, /mail\.google\.com/);
 
-      const convs = await (await fetch(`${base}/api/v1/conversations?range=24h`)).json();
+      const convs = await (await fetch(`${base}/api/v1/conversations?range=24h`, { headers: authHeaders })).json();
       assert.equal(convs.data.length, 2);
       assert.equal(convs.data[0].app_protocol, "App #195");
 
-      const csvRes = await fetch(`${base}/api/v1/reports/generate?type=security_blocked&range=24h&format=csv`);
+      const csvRes = await fetch(`${base}/api/v1/reports/generate?type=security_blocked&range=24h&format=csv`, { headers: authHeaders });
       assert.equal(csvRes.status, 200);
       assert.match(csvRes.headers.get("content-type"), /text\/csv/);
       const csvText = await csvRes.text();
       assert.match(csvText, /blocked\.telemetry\.net/);
       assert.match(csvText, /RX \(MB\),TX \(MB\)/);
 
-      const jsonReport = await (await fetch(`${base}/api/v1/reports/generate?type=security_blocked&range=24h&format=json`)).json();
+      const jsonReport = await (await fetch(`${base}/api/v1/reports/generate?type=security_blocked&range=24h&format=json`, { headers: authHeaders })).json();
       assert.equal(jsonReport.data.rows[0].rx_bytes, 200);
 
       const mbCsv = formatCsvReportInMb(
@@ -240,7 +241,7 @@ test("Phase 8 HTTP endpoints serve Security Posture, Protocols, DNS/TLS, Convers
       await flowSync.syncOnce();
 
       const clientDetail = await (
-        await fetch(`${base}/api/v1/traffic/clients/first?range=1h`)
+        await fetch(`${base}/api/v1/traffic/clients/first?range=1h`, { headers: authHeaders })
       ).json();
       assert.equal(clientDetail.data.available, true);
       assert.equal(clientDetail.data.client.mac, "aa:11:22:33:44:55");

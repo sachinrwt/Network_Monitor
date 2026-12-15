@@ -13,17 +13,19 @@ import { formatTimestamp } from "@/lib/formatters";
 import { DIAGNOSTICS_SECTION_TABS } from "@/lib/navigation";
 
 export function CollectorHealthPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
 
   const healthQuery = useQuery({
-    queryKey: ["collector-health"],
+    queryKey: ["collector-health", managedDeviceId],
     queryFn: () => apiClient.getCollectorHealth(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 10_000,
   });
 
   const historyQuery = useQuery({
-    queryKey: ["collection-history"],
+    queryKey: ["collection-history", managedDeviceId],
     queryFn: () => apiClient.getCollectionHistory(30),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 15_000,
   });
 

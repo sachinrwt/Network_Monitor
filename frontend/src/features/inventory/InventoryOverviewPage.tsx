@@ -8,14 +8,16 @@ import { apiClient } from "@/lib/api-client";
 import { formatTimestamp } from "@/lib/formatters";
 
 export function InventoryOverviewPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const summaryQuery = useQuery({
-    queryKey: ["inventory-summary"],
+    queryKey: ["inventory-summary", managedDeviceId],
     queryFn: () => apiClient.getInventorySummary("all"),
+    enabled: Boolean(managedDeviceId),
   });
   const changesQuery = useQuery({
-    queryKey: ["inventory-changes"],
+    queryKey: ["inventory-changes", managedDeviceId],
     queryFn: () => apiClient.getInventoryChanges(20),
+    enabled: Boolean(managedDeviceId),
   });
 
   if (summaryQuery.isError) {

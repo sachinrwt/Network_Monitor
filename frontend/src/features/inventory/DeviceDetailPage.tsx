@@ -19,7 +19,7 @@ function parseDeviceTab(raw: string | null, fallback: TabKey): TabKey {
 export function DeviceDetailPage({ initialTab = "Clients" }: { initialTab?: TabKey } = {}) {
   const { id = "" } = useParams<{ id: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const tab = parseDeviceTab(searchParams.get("tab"), initialTab);
 
   const setTab = (nextTab: TabKey) => {
@@ -31,9 +31,9 @@ export function DeviceDetailPage({ initialTab = "Clients" }: { initialTab?: TabK
   };
 
   const query = useQuery({
-    queryKey: ["inventory-device-detail", id],
+    queryKey: ["inventory-device-detail", managedDeviceId, id],
     queryFn: () => apiClient.getInventoryDeviceDetail(id),
-    enabled: Boolean(id),
+    enabled: Boolean(id && managedDeviceId),
   });
 
   if (query.isError) {

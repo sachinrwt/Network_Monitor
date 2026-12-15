@@ -1,5 +1,13 @@
 import type { ApiMeta, TimeRangePreset } from "@/types/api";
 import type {
+  PublicAccessPointOption,
+  PublicDisplayAccessPointsResponse,
+  PublicDisplayConfigResponse,
+  PublicDisplayRange,
+  PublicDisplaySummaryResponse,
+  PublicUserLabelMode,
+} from "@/types/display";
+import type {
   AlertItem,
   CollectionRunRecord,
   CollectorHealth,
@@ -47,6 +55,10 @@ import type {
   UnknownTrafficSummaryResponse,
   UnknownTrafficFlowsResponse,
   DomainVisibilityDiagnosticsResponse,
+  ManagedDevice,
+  ManagedDeviceAuditRow,
+  ManagedDeviceConnectionTestResult,
+  ManagedDeviceSyncResult,
 } from "@/types/network";
 import type {
   CaptureCapabilitiesResponse,
@@ -88,19 +100,27 @@ export function buildMeta(source: string, range: TimeRangePreset | string, stale
   };
 }
 
-export function getMockOverview(siteId: string): OverviewSummary {
+export function getMockOverview(siteId: string, managedDeviceId?: string | null): OverviewSummary {
   const nowIso = new Date(Date.now() - 4_000).toISOString();
   const isMain = siteId === "default";
+  const ctrlFactor =
+    managedDeviceId === "ctrl-south-wing"
+      ? 0.42
+      : managedDeviceId === "ctrl-west-clinic"
+        ? 0.16
+        : managedDeviceId && managedDeviceId !== "ctrl-primary"
+          ? 0.31
+          : 1;
 
   return {
-    wan_rx_bps: isMain ? 48_250_000 : 12_400_000,
-    wan_tx_bps: isMain ? 11_800_000 : 3_150_000,
-    wan_peak_rx_bps: isMain ? 96_400_000 : 28_500_000,
-    wan_peak_tx_bps: isMain ? 24_100_000 : 7_800_000,
-    wan_latency_ms: isMain ? 11.4 : 23.8,
+    wan_rx_bps: Math.round((isMain ? 48_250_000 : 12_400_000) * ctrlFactor),
+    wan_tx_bps: Math.round((isMain ? 11_800_000 : 3_150_000) * ctrlFactor),
+    wan_peak_rx_bps: Math.round((isMain ? 96_400_000 : 28_500_000) * ctrlFactor),
+    wan_peak_tx_bps: Math.round((isMain ? 24_100_000 : 7_800_000) * ctrlFactor),
+    wan_latency_ms: isMain ? Number((11.4 / Math.sqrt(ctrlFactor)).toFixed(1)) : 23.8,
     wan_packet_loss_pct: isMain ? 0.02 : 0.15,
     wan_availability_pct: isMain ? 99.98 : 99.85,
-    connected_clients: isMain ? 248 : 64,
+    connected_clients: Math.round((isMain ? 248 : 64) * ctrlFactor),
     clients_joined: isMain ? 19 : 5,
     clients_left: isMain ? 14 : 3,
     sensor_pps: isMain ? 18_420 : null,
@@ -2464,6 +2484,315 @@ export function getMockUnknownTrafficFlows(siteId: string, reason = "", maskClie
   return { total: rows.length, page: 1, page_size: 25, rows };
 }
 
+export const MOCK_MANAGED_DEVICES_INITIAL: ManagedDevice[] = [
+  {
+    id: "ctrl-primary",
+    name: "Primary Campus UDM Pro Max",
+    description: "Main hospital core gateway & switch fabric",
+    base_url: "https://172.17.30.1",
+    api_type: "official_integration",
+    site_id: "default",
+    local_base_url: "https://172.17.30.1",
+    local_user: "monitor",
+    verify_tls: "false",
+    cert_fingerprint: null,
+    has_api_key: true,
+    has_local_credentials: true,
+    enabled: true,
+    is_default: true,
+    connection_status: "healthy",
+    last_successful_connection_at: new Date().toISOString(),
+    last_tested_at: new Date().toISOString(),
+    last_latency_ms: 14.2,
+    last_error_at: null,
+    last_error_summary: null,
+    last_error_category: null,
+    deleted_at: null,
+    created_at: "2026-12-01T00:00:00.000Z",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "ctrl-south-wing",
+    name: "South Surgical Wing UDM Pro",
+    description: "Surgical theater & ICU isolated controller",
+    base_url: "https://172.18.10.1",
+    api_type: "official_integration",
+    site_id: "default",
+    local_base_url: "https://172.18.10.1",
+    local_user: "monitor",
+    verify_tls: "false",
+    cert_fingerprint: null,
+    has_api_key: true,
+    has_local_credentials: true,
+    enabled: true,
+    is_default: false,
+    connection_status: "healthy",
+    last_successful_connection_at: new Date().toISOString(),
+    last_tested_at: new Date().toISOString(),
+    last_latency_ms: 21.8,
+    last_error_at: null,
+    last_error_summary: null,
+    last_error_category: null,
+    deleted_at: null,
+    created_at: "2026-12-05T00:00:00.000Z",
+    updated_at: new Date().toISOString(),
+  },
+  {
+    id: "ctrl-west-clinic",
+    name: "West Outpatient Clinic UCG-Max",
+    description: "Satellite clinic controller (degraded test link)",
+    base_url: "https://192.168.40.1",
+    api_type: "official_integration",
+    site_id: "default",
+    local_base_url: "https://192.168.40.1",
+    local_user: null,
+    verify_tls: "false",
+    cert_fingerprint: null,
+    has_api_key: true,
+    has_local_credentials: false,
+    enabled: true,
+    is_default: false,
+    connection_status: "degraded",
+    last_successful_connection_at: "2026-12-13T18:00:00.000Z",
+    last_tested_at: "2026-12-14T06:00:00.000Z",
+    last_latency_ms: 148.5,
+    last_error_at: "2026-12-14T06:00:00.000Z",
+    last_error_summary: "Upstream timeout polling stat/sta",
+    last_error_category: "timeout",
+    deleted_at: null,
+    created_at: "2026-12-08T00:00:00.000Z",
+    updated_at: new Date().toISOString(),
+  },
+];
+
+let mockManagedDevicesState: ManagedDevice[] = MOCK_MANAGED_DEVICES_INITIAL.map((d) => ({ ...d }));
+let mockSelectedDeviceId: string | null = "ctrl-primary";
+const mockDeviceAuditState: ManagedDeviceAuditRow[] = [
+  {
+    audit_id: 1,
+    controller_id: "ctrl-primary",
+    actor: "env_bootstrap",
+    action: "created",
+    summary: "Bootstrapped managed device 'Primary Campus UDM Pro Max' from environment config",
+    before_json: null,
+    after_json: null,
+    created_at_utc: "2026-12-01T00:00:00.000Z",
+  },
+];
+
+export function resetMockManagedDevices() {
+  mockManagedDevicesState = MOCK_MANAGED_DEVICES_INITIAL.map((d) => ({ ...d }));
+  mockSelectedDeviceId = "ctrl-primary";
+}
+
+export function getMockManagedDevices(includeDisabled = true): {
+  devices: ManagedDevice[];
+  defaultDeviceId: string | null;
+  selectedDeviceId: string | null;
+} {
+  const active = mockManagedDevicesState.filter((d) => !d.deleted_at);
+  const filtered = includeDisabled ? active : active.filter((d) => d.enabled);
+  const defaultDev = active.find((d) => d.enabled && d.is_default) ?? active.find((d) => d.enabled) ?? null;
+  const selectedValid = active.find((d) => d.id === mockSelectedDeviceId && d.enabled);
+  return {
+    devices: filtered.map((d) => ({ ...d })),
+    defaultDeviceId: defaultDev?.id ?? null,
+    selectedDeviceId: selectedValid?.id ?? defaultDev?.id ?? null,
+  };
+}
+
+export function getMockSelectedDevicePreference(): {
+  selected_device_id: string | null;
+  saved_device_id: string | null;
+} {
+  const active = mockManagedDevicesState.filter((d) => !d.deleted_at && d.enabled);
+  const valid = active.find((d) => d.id === mockSelectedDeviceId);
+  const def = active.find((d) => d.is_default) ?? active[0] ?? null;
+  return {
+    selected_device_id: valid?.id ?? def?.id ?? null,
+    saved_device_id: valid?.id ?? null,
+  };
+}
+
+export function setMockSelectedDevicePreference(controllerId: string): { selected_device_id: string } {
+  const target = mockManagedDevicesState.find((d) => d.id === controllerId && !d.deleted_at);
+  if (!target) throw new Error(`API 404: Managed device '${controllerId}' not found`);
+  if (!target.enabled) throw new Error(`API 409: Managed device '${controllerId}' is disabled`);
+  mockSelectedDeviceId = target.id;
+  return { selected_device_id: target.id };
+}
+
+export function createMockManagedDevice(payload: Record<string, unknown>): ManagedDevice {
+  const now = new Date().toISOString();
+  const id = String(payload.id || `ctrl-${Math.random().toString(36).slice(2, 8)}`);
+  if (payload.is_default) {
+    mockManagedDevicesState.forEach((d) => {
+      d.is_default = false;
+    });
+  }
+  const dev: ManagedDevice = {
+    id,
+    name: String(payload.name || "New Controller"),
+    description: payload.description ? String(payload.description) : null,
+    base_url: String(payload.base_url || "https://192.168.1.1"),
+    api_type: "official_integration",
+    site_id: String(payload.site_id || "default"),
+    local_base_url: payload.local_base_url ? String(payload.local_base_url) : null,
+    local_user: payload.local_user ? String(payload.local_user) : null,
+    verify_tls: String(payload.verify_tls ?? "false"),
+    cert_fingerprint: null,
+    has_api_key: Boolean(payload.api_key),
+    has_local_credentials: Boolean(payload.local_pass),
+    enabled: payload.enabled !== false,
+    is_default: Boolean(payload.is_default),
+    connection_status: "unknown",
+    last_successful_connection_at: null,
+    last_tested_at: null,
+    last_latency_ms: null,
+    last_error_at: null,
+    last_error_summary: null,
+    last_error_category: null,
+    deleted_at: null,
+    created_at: now,
+    updated_at: now,
+  };
+  mockManagedDevicesState.push(dev);
+  mockDeviceAuditState.unshift({
+    audit_id: mockDeviceAuditState.length + 1,
+    controller_id: dev.id,
+    actor: "administrator",
+    action: "created",
+    summary: `Created managed device '${dev.name}'`,
+    before_json: null,
+    after_json: null,
+    created_at_utc: now,
+  });
+  return { ...dev };
+}
+
+export function updateMockManagedDevice(id: string, patch: Record<string, unknown>): ManagedDevice {
+  const idx = mockManagedDevicesState.findIndex((d) => d.id === id && !d.deleted_at);
+  if (idx < 0) throw new Error(`API 404: Managed device '${id}' not found`);
+  const prev = mockManagedDevicesState[idx];
+  const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled;
+  if (!nextEnabled && prev.is_default) {
+    const rep = mockManagedDevicesState.find((d) => d.id !== id && !d.deleted_at && d.enabled);
+    if (!rep) throw new Error("API 409: Cannot disable the last enabled controller device");
+    rep.is_default = true;
+  }
+  if (patch.is_default && nextEnabled) {
+    mockManagedDevicesState.forEach((d) => {
+      if (d.id !== id) d.is_default = false;
+    });
+  }
+  const now = new Date().toISOString();
+  const updated: ManagedDevice = {
+    ...prev,
+    name: patch.name !== undefined ? String(patch.name) : prev.name,
+    description: patch.description !== undefined ? (patch.description ? String(patch.description) : null) : prev.description,
+    base_url: patch.base_url !== undefined ? String(patch.base_url) : prev.base_url,
+    site_id: patch.site_id !== undefined ? String(patch.site_id) : prev.site_id,
+    local_base_url: patch.local_base_url !== undefined ? (patch.local_base_url ? String(patch.local_base_url) : null) : prev.local_base_url,
+    local_user: patch.local_user !== undefined ? (patch.local_user ? String(patch.local_user) : null) : prev.local_user,
+    verify_tls: patch.verify_tls !== undefined ? String(patch.verify_tls) : prev.verify_tls,
+    enabled: nextEnabled,
+    is_default: nextEnabled ? (patch.is_default !== undefined ? Boolean(patch.is_default) : prev.is_default) : false,
+    connection_status: !nextEnabled ? "disabled" : prev.connection_status === "disabled" ? "unknown" : prev.connection_status,
+    updated_at: now,
+  };
+  mockManagedDevicesState[idx] = updated;
+  return { ...updated };
+}
+
+export function replaceMockManagedCredential(id: string): ManagedDevice {
+  const idx = mockManagedDevicesState.findIndex((d) => d.id === id && !d.deleted_at);
+  if (idx < 0) throw new Error(`API 404: Managed device '${id}' not found`);
+  const now = new Date().toISOString();
+  mockManagedDevicesState[idx] = {
+    ...mockManagedDevicesState[idx],
+    has_api_key: true,
+    connection_status: mockManagedDevicesState[idx].enabled ? "unknown" : "disabled",
+    updated_at: now,
+  };
+  mockDeviceAuditState.unshift({
+    audit_id: mockDeviceAuditState.length + 1,
+    controller_id: id,
+    actor: "administrator",
+    action: "credential_rotated",
+    summary: `Replaced encrypted credentials for '${mockManagedDevicesState[idx].name}'`,
+    before_json: null,
+    after_json: null,
+    created_at_utc: now,
+  });
+  return { ...mockManagedDevicesState[idx] };
+}
+
+export function testMockManagedConnection(id?: string): ManagedDeviceConnectionTestResult {
+  const now = new Date().toISOString();
+  const res: ManagedDeviceConnectionTestResult = {
+    ok: true,
+    status: "healthy",
+    latency_ms: 16.4,
+    sites_detected: 2,
+    tested_at: now,
+    error_category: null,
+    error_summary: null,
+  };
+  if (id) {
+    const dev = mockManagedDevicesState.find((d) => d.id === id && !d.deleted_at);
+    if (dev) {
+      dev.connection_status = "healthy";
+      dev.last_tested_at = now;
+      dev.last_successful_connection_at = now;
+      dev.last_latency_ms = 16.4;
+      dev.last_error_summary = null;
+    }
+  }
+  return res;
+}
+
+export function syncMockManagedDevice(id: string): ManagedDeviceSyncResult {
+  const now = new Date().toISOString();
+  const dev = mockManagedDevicesState.find((d) => d.id === id && !d.deleted_at);
+  if (dev) {
+    dev.last_successful_connection_at = now;
+    dev.connection_status = "healthy";
+    mockDeviceAuditState.unshift({
+      audit_id: mockDeviceAuditState.length + 1,
+      controller_id: id,
+      actor: "administrator",
+      action: "sync_triggered",
+      summary: `Triggered manual sync for '${dev.name}'`,
+      before_json: null,
+      after_json: null,
+      created_at_utc: now,
+    });
+  }
+  return { controller_id: id, ok: true, duration_ms: 185, errors: [] };
+}
+
+export function deactivateMockManagedDevice(id: string): { deactivated: boolean; id: string } {
+  const active = mockManagedDevicesState.filter((d) => !d.deleted_at && d.enabled);
+  const target = mockManagedDevicesState.find((d) => d.id === id && !d.deleted_at);
+  if (!target) throw new Error(`API 404: Managed device '${id}' not found`);
+  if (target.enabled && active.length <= 1) {
+    throw new Error("API 409: Cannot deactivate the only remaining enabled controller");
+  }
+  target.enabled = false;
+  target.is_default = false;
+  target.deleted_at = new Date().toISOString();
+  target.connection_status = "disabled";
+  if (mockSelectedDeviceId === id) {
+    const next = mockManagedDevicesState.find((d) => !d.deleted_at && d.enabled);
+    mockSelectedDeviceId = next?.id ?? null;
+  }
+  return { deactivated: true, id };
+}
+
+export function getMockManagedDeviceAudit(id: string): ManagedDeviceAuditRow[] {
+  return mockDeviceAuditState.filter((r) => r.controller_id === id);
+}
+
 export function getMockDomainVisibilityDiagnostics(): DomainVisibilityDiagnosticsResponse {
   return {
     counts: {
@@ -2503,5 +2832,312 @@ export function getMockDomainVisibilityDiagnostics(): DomainVisibilityDiagnostic
       "DoH, DoT, ECH, VPN tunnels, and hardware-offloaded traffic prevent domain visibility when metadata is unavailable.",
       "Shared CDN/cloud IPs hosting multiple domains are classified as ambiguous rather than guessed.",
     ],
+  };
+}
+
+interface MockPublicDisplayState {
+  enabled: boolean;
+  allowedDeviceIds: string[];
+  defaultDeviceId: string | null;
+  accessKey: string;
+  userLabelMode: PublicUserLabelMode;
+  showUsers: boolean;
+  dataAgeSeconds: number | null;
+  emptyTraffic: boolean;
+  transientError: string | null;
+  buildVersion: string;
+  accessPointsByDevice: Record<string, PublicAccessPointOption[]>;
+}
+
+const DEFAULT_MOCK_APS: Record<string, PublicAccessPointOption[]> = {
+  "ctrl-primary": [
+    { id: "ap-general-counsel", label: "General Counsel" },
+    { id: "ap-ayushman", label: "Ayushman" },
+    { id: "ap-gen-reg", label: "Gen-Reg" },
+  ],
+  "ctrl-south-wing": [
+    { id: "ap-icu-north", label: "ICU North" },
+    { id: "ap-ot-suite", label: "OT Suite" },
+  ],
+};
+
+let mockPublicDisplayState: MockPublicDisplayState = {
+  enabled: true,
+  allowedDeviceIds: ["ctrl-primary", "ctrl-south-wing"],
+  defaultDeviceId: "ctrl-primary",
+  accessKey: "",
+  userLabelMode: "masked",
+  showUsers: true,
+  dataAgeSeconds: 12,
+  emptyTraffic: false,
+  transientError: null,
+  buildVersion: "dev-1.0.0",
+  accessPointsByDevice: {
+    "ctrl-primary": [...DEFAULT_MOCK_APS["ctrl-primary"]],
+    "ctrl-south-wing": [...DEFAULT_MOCK_APS["ctrl-south-wing"]],
+  },
+};
+
+export function resetMockPublicDisplay() {
+  mockPublicDisplayState = {
+    enabled: true,
+    allowedDeviceIds: ["ctrl-primary", "ctrl-south-wing"],
+    defaultDeviceId: "ctrl-primary",
+    accessKey: "",
+    userLabelMode: "masked",
+    showUsers: true,
+    dataAgeSeconds: 12,
+    emptyTraffic: false,
+    transientError: null,
+    buildVersion: "dev-1.0.0",
+    accessPointsByDevice: {
+      "ctrl-primary": [...DEFAULT_MOCK_APS["ctrl-primary"]],
+      "ctrl-south-wing": [...DEFAULT_MOCK_APS["ctrl-south-wing"]],
+    },
+  };
+}
+
+export function setMockPublicDisplayOverrides(patch: Partial<MockPublicDisplayState>) {
+  mockPublicDisplayState = {
+    ...mockPublicDisplayState,
+    ...patch,
+    ...(patch.accessPointsByDevice ? { accessPointsByDevice: patch.accessPointsByDevice } : {}),
+  };
+}
+
+function maskMockUser(raw: string, rank: number, mode: PublicUserLabelMode): string {
+  if (mode === "alias") return `Device ${String(rank).padStart(2, "0")}`;
+  if (mode === "hostname") return raw;
+  return raw.length >= 7 ? `${raw.slice(0, 3)}••••${raw.slice(-3)}` : `${raw.slice(0, 2)}••••`;
+}
+
+function resolveMockPublicController(deviceId?: string | null, accessKey?: string | null) {
+  if (!mockPublicDisplayState.enabled) {
+    throw new Error("Display unavailable");
+  }
+  if (mockPublicDisplayState.transientError) {
+    throw new Error(mockPublicDisplayState.transientError);
+  }
+  if (mockPublicDisplayState.accessKey && accessKey !== mockPublicDisplayState.accessKey) {
+    throw new Error("Display unavailable");
+  }
+  const targetId = deviceId || mockPublicDisplayState.defaultDeviceId;
+  if (!targetId || !mockPublicDisplayState.allowedDeviceIds.includes(targetId)) {
+    throw new Error("Display unavailable");
+  }
+  const dev = mockManagedDevicesState.find((d) => d.id === targetId && d.enabled && !d.deleted_at);
+  return {
+    id: targetId,
+    label: dev?.name || (targetId === "ctrl-south-wing" ? "South Surgical Wing UDM Pro" : "Primary UniFi Controller"),
+  };
+}
+
+export function getMockPublicDisplayConfig({
+  deviceId,
+  accessKey,
+}: {
+  deviceId?: string | null;
+  accessKey?: string | null;
+} = {}): PublicDisplayConfigResponse {
+  const controller = resolveMockPublicController(deviceId, accessKey);
+  return {
+    enabled: true,
+    controller,
+    allowed_ranges: ["1h", "6h", "24h", "7d"],
+    default_range: "24h",
+    refresh_interval_sec: 30,
+    min_refresh_sec: 15,
+    max_refresh_sec: 300,
+    user_label_mode: mockPublicDisplayState.userLabelMode,
+    show_users: mockPublicDisplayState.showUsers,
+    build_version: mockPublicDisplayState.buildVersion,
+  };
+}
+
+export function getMockPublicAccessPoints({
+  deviceId,
+  accessKey,
+}: {
+  deviceId?: string | null;
+  accessKey?: string | null;
+} = {}): PublicDisplayAccessPointsResponse {
+  const controller = resolveMockPublicController(deviceId, accessKey);
+  return {
+    controller,
+    access_points: mockPublicDisplayState.accessPointsByDevice[controller.id] ?? [],
+    generated_at: new Date().toISOString(),
+  };
+}
+
+export function getMockPublicDisplaySummary({
+  deviceId,
+  apId,
+  range,
+  accessKey,
+}: {
+  deviceId?: string | null;
+  apId?: string | null;
+  range: PublicDisplayRange;
+  accessKey?: string | null;
+}): PublicDisplaySummaryResponse {
+  const controller = resolveMockPublicController(deviceId, accessKey);
+  const aps = mockPublicDisplayState.accessPointsByDevice[controller.id] ?? [];
+  const selectedAp = apId ? aps.find((a) => a.id === apId) ?? null : null;
+  if (apId && !selectedAp) {
+    throw new Error("Access Point unavailable");
+  }
+
+  const nowIso = new Date().toISOString();
+  const ageSec = mockPublicDisplayState.dataAgeSeconds;
+  const lastUpdatedIso =
+    ageSec !== null ? new Date(Date.now() - ageSec * 1000).toISOString() : nowIso;
+
+  if (mockPublicDisplayState.emptyTraffic) {
+    return {
+      applications: [],
+      users: mockPublicDisplayState.showUsers ? [] : null,
+      totals: { bytes_rx: 0, bytes_tx: 0, bytes_total: 0 },
+      counts: { active_users: 0, applications_observed: 0, connected_clients: 0 },
+      scope: {
+        controller_id: controller.id,
+        controller_label: controller.label,
+        ap_id: selectedAp?.id ?? null,
+        ap_label: selectedAp?.label ?? "All Access Points",
+        range,
+      },
+      attribution_rule:
+        "Traffic is attributed to the Access Point recorded in the controller's latest client association snapshot. Wired clients appear under All Access Points only; clients without a known Access Point are excluded from single-Access Point views and never guessed.",
+      data_source: "flow_store",
+      resolution: range === "7d" ? "hourly_rollup" : "flow",
+      generated_at: nowIso,
+      last_updated_at: lastUpdatedIso,
+      data_age_seconds: ageSec,
+      show_users: mockPublicDisplayState.showUsers,
+      user_label_mode: mockPublicDisplayState.userLabelMode,
+      build_version: mockPublicDisplayState.buildVersion,
+    };
+  }
+
+  const rangeFactor = range === "1h" ? 0.15 : range === "6h" ? 0.45 : range === "7d" ? 4.2 : 1;
+  const apFactor = !selectedAp
+    ? 1
+    : selectedAp.id === "ap-ayushman"
+      ? 0.48
+      : selectedAp.id === "ap-general-counsel"
+        ? 0.34
+        : 0.25;
+  const ctrlFactor = controller.id === "ctrl-south-wing" ? 0.55 : 1;
+  const f = rangeFactor * apFactor * ctrlFactor;
+
+  const baseApps = [
+    { name: "EyeSmart EMR", category: "Clinical Applications", rx: 820_000_000, tx: 290_000_000 },
+    { name: "YouTube", category: "Streaming Media", rx: 640_000_000, tx: 42_000_000 },
+    { name: "TLS", category: "Encrypted Web", rx: 410_000_000, tx: 165_000_000 },
+    { name: "Microsoft 365", category: "Productivity", rx: 280_000_000, tx: 112_000_000 },
+    { name: "Google Services", category: "Cloud Services", rx: 215_000_000, tx: 64_000_000 },
+    { name: "DICOM PACS Sync", category: "Clinical Applications", rx: 145_000_000, tx: 195_000_000 },
+    { name: "WhatsApp", category: "Messaging", rx: 94_000_000, tx: 38_000_000 },
+    { name: "Zoom Meetings", category: "Conferencing", rx: 85_000_000, tx: 78_000_000 },
+    { name: "Apple Updates", category: "Software Updates", rx: 72_000_000, tx: 9_000_000 },
+    { name: "DNS", category: "Network Services", rx: 24_000_000, tx: 18_000_000 },
+  ].map((a) => ({
+    ...a,
+    bytes_rx: Math.round(a.rx * f),
+    bytes_tx: Math.round(a.tx * f),
+    bytes_total: Math.round((a.rx + a.tx) * f),
+  }));
+
+  const rawTotalRx = baseApps.reduce((s, a) => s + a.bytes_rx, 0);
+  const rawTotalTx = baseApps.reduce((s, a) => s + a.bytes_tx, 0);
+  const rawTotalAll = rawTotalRx + rawTotalTx;
+
+  const applications = baseApps.map((a, i) => ({
+    rank: i + 1,
+    name: a.name,
+    category: a.category,
+    bytes_rx: a.bytes_rx,
+    bytes_tx: a.bytes_tx,
+    bytes_total: a.bytes_total,
+    share_pct: rawTotalAll > 0 ? Number(((a.bytes_total / rawTotalAll) * 100).toFixed(1)) : 0,
+  }));
+
+  const rawUsers = (selectedAp?.id === "ap-general-counsel"
+    ? [
+        { raw: "counsel-desktop-01", dt: "desktop" as const, rx: 320_000_000, tx: 95_000_000 },
+        { raw: "legal-laptop-04", dt: "laptop" as const, rx: 210_000_000, tx: 72_000_000 },
+        { raw: "clerk-workstation", dt: "desktop" as const, rx: 145_000_000, tx: 34_000_000 },
+      ]
+    : selectedAp?.id === "ap-gen-reg"
+      ? [
+          { raw: "genreg-registration-desk-workstation", dt: "desktop" as const, rx: 390_000_000, tx: 112_000_000 },
+          { raw: "genreg-laser-printer-counter-1", dt: "printer" as const, rx: 215_000_000, tx: 48_000_000 },
+          { raw: "patient-token-smart-tv-display", dt: "smart_tv" as const, rx: 165_000_000, tx: 19_000_000 },
+          { raw: "Redmi-Note-9-Pro-Max", dt: "smartphone" as const, rx: 120_000_000, tx: 34_000_000 },
+        ]
+      : [
+          { raw: "ayushman-laptop", dt: "laptop" as const, rx: 480_000_000, tx: 140_000_000 },
+          { raw: "triage-desk-02", dt: "desktop" as const, rx: 360_000_000, tx: 95_000_000 },
+          { raw: "counsel-workstation", dt: "desktop" as const, rx: 290_000_000, tx: 88_000_000 },
+          { raw: "opd-imaging-pc", dt: "desktop" as const, rx: 240_000_000, tx: 175_000_000 },
+          { raw: "nursing-station-3", dt: "unknown" as const, rx: 195_000_000, tx: 62_000_000 },
+          { raw: "genreg-kiosk-01", dt: "desktop" as const, rx: 155_000_000, tx: 41_000_000 },
+          { raw: "pharmacy-pos-02", dt: "unknown" as const, rx: 132_000_000, tx: 29_000_000 },
+          { raw: "retina-diag-lab", dt: "unknown" as const, rx: 118_000_000, tx: 84_000_000 },
+          { raw: "doctor-ipad-pro", dt: "tablet" as const, rx: 94_000_000, tx: 24_000_000 },
+          { raw: "reception-server", dt: "server" as const, rx: 78_000_000, tx: 19_000_000 },
+        ]
+  ).map((u, idx) => ({
+    raw: u.raw,
+    ip: `172.17.26.${101 + idx}`,
+    device_type: u.dt,
+    bytes_rx: Math.round(u.rx * f),
+    bytes_tx: Math.round(u.tx * f),
+    bytes_total: Math.round((u.rx + u.tx) * f),
+  }));
+
+  const userSum = rawUsers.reduce((s, u) => s + u.bytes_total, 0);
+  const users = mockPublicDisplayState.showUsers
+    ? rawUsers.map((u, idx) => ({
+        rank: idx + 1,
+        label: maskMockUser(u.raw, idx + 1, mockPublicDisplayState.userLabelMode),
+        ...(mockPublicDisplayState.userLabelMode === "hostname" ? { ip: u.ip } : {}),
+        device_type: u.device_type,
+        bytes_rx: u.bytes_rx,
+        bytes_tx: u.bytes_tx,
+        bytes_total: u.bytes_total,
+        share_pct: userSum > 0 ? Number(((u.bytes_total / userSum) * 100).toFixed(1)) : 0,
+      }))
+    : null;
+
+  return {
+    applications,
+    users,
+    totals: {
+      bytes_rx: rawTotalRx,
+      bytes_tx: rawTotalTx,
+      bytes_total: rawTotalAll,
+    },
+    counts: {
+      active_users: selectedAp ? rawUsers.length * 4 : Math.round(86 * ctrlFactor),
+      applications_observed: selectedAp ? 22 : 48,
+      connected_clients: selectedAp ? Math.round(28 * apFactor * 2) : Math.round(248 * ctrlFactor),
+    },
+    scope: {
+      controller_id: controller.id,
+      controller_label: controller.label,
+      ap_id: selectedAp?.id ?? null,
+      ap_label: selectedAp?.label ?? "All Access Points",
+      range,
+    },
+    attribution_rule:
+      "Traffic is attributed to the Access Point recorded in the controller's latest client association snapshot. Wired clients appear under All Access Points only; clients without a known Access Point are excluded from single-Access Point views and never guessed.",
+    data_source: range === "7d" ? "hourly_rollup_store" : "flow_store",
+    resolution: range === "7d" ? "hourly_rollup" : "flow",
+    generated_at: nowIso,
+    last_updated_at: lastUpdatedIso,
+    data_age_seconds: ageSec,
+    show_users: mockPublicDisplayState.showUsers,
+    user_label_mode: mockPublicDisplayState.userLabelMode,
+    build_version: mockPublicDisplayState.buildVersion,
   };
 }

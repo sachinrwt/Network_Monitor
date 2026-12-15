@@ -8,7 +8,7 @@ import { apiClient } from "@/lib/api-client";
 import { formatBitsPerSec, formatBytes, formatTimestamp } from "@/lib/formatters";
 
 export function TrafficInvestigationPage() {
-  const { siteId: globalSiteId, useUtc } = useGlobalFilters();
+  const { siteId: globalSiteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [searchParams] = useSearchParams();
 
   const siteId = searchParams.get("siteId") || globalSiteId;
@@ -19,7 +19,7 @@ export function TrafficInvestigationPage() {
   const interval = searchParams.get("interval") || "30s";
 
   const query = useQuery({
-    queryKey: ["traffic-investigation", siteId, gatewayDeviceId, timestamp, from, to, interval],
+    queryKey: ["traffic-investigation", managedDeviceId, siteId, gatewayDeviceId, timestamp, from, to, interval],
     queryFn: () =>
       apiClient.getTrafficInvestigation({
         siteId,
@@ -29,6 +29,7 @@ export function TrafficInvestigationPage() {
         to,
         interval,
       }),
+    enabled: Boolean(managedDeviceId),
   });
 
   if (query.isError) {

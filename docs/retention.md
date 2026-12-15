@@ -20,5 +20,9 @@ Every persisted table and capture directory maintains an explicit retention ceil
 | `domain_observations` | 30 days (`DOMAIN_OBSERVATION_RETENTION_DAYS`) | — | `pruneDomainVisibility` | Rebuilds `domain_aggregates` from retained observations on prune so totals stay consistent |
 | `client_ip_history` | 90 days (`IP_HISTORY_RETENTION_DAYS`) | — | `pruneDomainVisibility` | Time-bounded IP-to-client mappings |
 | `unknown_flow_classifications` | Matches `traffic_flows` (`FLOW_RETENTION_DAYS`) | Matches `traffic_flows` | `pruneDomainVisibility` | Precomputed Unknown/Unclassified flow breakdown |
-| `dns_ingestion_runs` | 30 days | — | `pruneDomainVisibility` | Modular DNS adapter poll runs |
-| `rule_audit_log` | Permanent (append-only) | — | Triggers block `UPDATE`/`DELETE` | Governance trail for domain rule promotion |
+| `dns_ingestion_runs` | 30 days | — | `pruneDomainVisibility` | Scoped per `controller_id`; modular DNS adapter poll runs |
+| `rule_audit_log` | Permanent (append-only) | — | Triggers block `UPDATE`/`DELETE` | Governance trail for domain rule promotion per `controller_id` |
+| `managed_devices` & `managed_device_secrets` | Retained on soft-delete (`deleted_at`) | — | Soft deactivation (`enabled=0`, `deleted_at`) | Deactivated controllers stop polling while preserving historical telemetry under `controller_id` |
+| `managed_device_audit_log` | Permanent (append-only) | — | Triggers block `UPDATE`/`DELETE` | Immutable audit log of controller creation, edits, credential rotation, sync triggers, and deactivation |
+| `user_preferences` | Persistent | 1 row per user/role | Upsert (`ON CONFLICT DO UPDATE`) | Stores persisted `selected_controller_id` per role/actor |
+| All Phase 1–11 time-series & inventory tables | Unchanged per-table windows above | Scoped per `controller_id` | Existing `HistoryStore` retention methods | Pruning operates within `controller_id` partitions cleanly across multiple controllers |

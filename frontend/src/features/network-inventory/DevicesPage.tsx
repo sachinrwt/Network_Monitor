@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { X } from "lucide-react";
@@ -13,13 +13,18 @@ import { DEVICE_SECTION_TABS } from "@/lib/navigation";
 import type { UniFiDevice } from "@/types/network";
 
 export function DevicesPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [selected, setSelected] = useState<UniFiDevice | null>(null);
   const [activeTab, setActiveTab] = useState<"Summary" | "Traffic" | "History">("Summary");
 
+  useEffect(() => {
+    setSelected(null);
+  }, [managedDeviceId]);
+
   const query = useQuery({
-    queryKey: ["devices", siteId],
+    queryKey: ["devices", managedDeviceId, siteId],
     queryFn: () => apiClient.getDevices(siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

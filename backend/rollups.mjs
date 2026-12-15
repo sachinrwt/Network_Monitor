@@ -12,19 +12,24 @@ export function toUtcHourStart(isoOrMs) {
  * Because active raw flows inside those hours are summed fresh into ON CONFLICT DO UPDATE,
  * updating counters on long-running flows never double-counts hourly totals.
  */
-export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date().toISOString()) {
+export function refreshHourlyRollups(
+  db,
+  hoursIterable,
+  updatedAtIso = new Date().toISOString(),
+  controllerId = "ctrl-primary"
+) {
   const hours = [...new Set([...hoursIterable].filter(Boolean))].sort();
   if (hours.length === 0) return { hoursUpdated: 0 };
 
   // Preload small association and network maps once to avoid unindexed LOWER() joins.
   const netNameById = new Map();
-  for (const row of db.prepare("SELECT network_id, name FROM network_inventory").all()) {
+  for (const row of db.prepare("SELECT network_id, name FROM network_inventory WHERE controller_id = ?").all(controllerId)) {
     if (row.network_id) netNameById.set(row.network_id, row.name || null);
   }
   const assocByKey = new Map();
   for (const row of db
-    .prepare("SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id FROM client_association")
-    .all()) {
+    .prepare("SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id FROM client_association WHERE controller_id = ?")
+    .all(controllerId)) {
     if (row.mac) {
       assocByKey.set(`${row.site_id}|${row.mac}`, {
         hostname: row.hostname || null,
@@ -38,18 +43,18 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
     SELECT site_id, client_mac, client_ip, client_name, category_id, app_id,
            app_name, category_name, wan_network, action, rx_bytes, tx_bytes
     FROM traffic_flows
-    WHERE observed_at_utc >= ? AND observed_at_utc < ?
+    WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?
   `);
 
   const deleteFlowRollupStmt = db.prepare(
-    "DELETE FROM traffic_flow_rollups_hourly WHERE hour_utc = ?"
+    "DELETE FROM traffic_flow_rollups_hourly WHERE controller_id = ? AND hour_utc = ?"
   );
   const insertFlowRollupStmt = db.prepare(`
     INSERT INTO traffic_flow_rollups_hourly
-      (hour_utc, site_id, client_mac, category_key, app_key, vlan_id,
+      (controller_id, hour_utc, site_id, client_mac, category_key, app_key, vlan_id,
        app_name, category_name, network_name, rx_bytes, tx_bytes, flow_count, blocked_flows, updated_at_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(hour_utc, site_id, client_mac, category_key, app_key, vlan_id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(controller_id, hour_utc, site_id, client_mac, category_key, app_key, vlan_id) DO UPDATE SET
       app_name = excluded.app_name,
       category_name = excluded.category_name,
       network_name = excluded.network_name,
@@ -61,14 +66,14 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
   `);
 
   const deleteClientRollupStmt = db.prepare(
-    "DELETE FROM client_traffic_hourly WHERE hour_utc = ?"
+    "DELETE FROM client_traffic_hourly WHERE controller_id = ? AND hour_utc = ?"
   );
   const insertClientRollupStmt = db.prepare(`
     INSERT INTO client_traffic_hourly
-      (hour_utc, site_id, client_mac, client_name, client_ip, vlan_id, network_name,
+      (controller_id, hour_utc, site_id, client_mac, client_name, client_ip, vlan_id, network_name,
        rx_bytes, tx_bytes, flow_count, blocked_flows, top_app_name, updated_at_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(hour_utc, site_id, client_mac) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(controller_id, hour_utc, site_id, client_mac) DO UPDATE SET
       client_name = excluded.client_name,
       client_ip = excluded.client_ip,
       vlan_id = excluded.vlan_id,
@@ -88,7 +93,7 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
       const startMs = Date.parse(hourUtc);
       if (!Number.isFinite(startMs)) continue;
       const hourEnd = new Date(startMs + 3600_000).toISOString();
-      const flows = selectHourFlowsStmt.all(hourUtc, hourEnd);
+      const flows = selectHourFlowsStmt.all(controllerId, hourUtc, hourEnd);
       if (flows.length === 0) continue;
 
       const flowRollups = new Map();
@@ -168,9 +173,10 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
         }
       }
 
-      deleteFlowRollupStmt.run(hourUtc);
+      deleteFlowRollupStmt.run(controllerId, hourUtc);
       for (const f of flowRollups.values()) {
         insertFlowRollupStmt.run(
+          controllerId,
           hourUtc,
           f.siteId,
           f.macLower,
@@ -188,7 +194,7 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
         );
       }
 
-      deleteClientRollupStmt.run(hourUtc);
+      deleteClientRollupStmt.run(controllerId, hourUtc);
       for (const c of clientRollups.values()) {
         let topAppName = null;
         let topAppBytes = -1;
@@ -199,6 +205,7 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
           }
         }
         insertClientRollupStmt.run(
+          controllerId,
           hourUtc,
           c.siteId,
           c.macLower,
@@ -229,17 +236,26 @@ export function refreshHourlyRollups(db, hoursIterable, updatedAtIso = new Date(
   return { hoursUpdated };
 }
 
-export function backfillMissingRollupHours(db, updatedAtIso = new Date().toISOString(), maxHours = 168) {
-  const minRow = db.prepare("SELECT observed_at_utc FROM traffic_flows ORDER BY observed_at_utc ASC LIMIT 1").get();
-  const maxRow = db.prepare("SELECT observed_at_utc FROM traffic_flows ORDER BY observed_at_utc DESC LIMIT 1").get();
+export function backfillMissingRollupHours(
+  db,
+  updatedAtIso = new Date().toISOString(),
+  maxHours = 168,
+  controllerId = "ctrl-primary"
+) {
+  const minRow = db
+    .prepare("SELECT observed_at_utc FROM traffic_flows WHERE controller_id = ? ORDER BY observed_at_utc ASC LIMIT 1")
+    .get(controllerId);
+  const maxRow = db
+    .prepare("SELECT observed_at_utc FROM traffic_flows WHERE controller_id = ? ORDER BY observed_at_utc DESC LIMIT 1")
+    .get(controllerId);
   const minHour = toUtcHourStart(minRow?.observed_at_utc);
   const maxHour = toUtcHourStart(maxRow?.observed_at_utc);
   if (!minHour || !maxHour) return { hoursUpdated: 0 };
 
   const existingHours = new Set(
     db
-      .prepare("SELECT DISTINCT hour_utc FROM traffic_flow_rollups_hourly")
-      .all()
+      .prepare("SELECT DISTINCT hour_utc FROM traffic_flow_rollups_hourly WHERE controller_id = ?")
+      .all(controllerId)
       .map((r) => r.hour_utc)
   );
 
@@ -253,23 +269,32 @@ export function backfillMissingRollupHours(db, updatedAtIso = new Date().toISOSt
     }
   }
   if (missingHours.length === 0) return { hoursUpdated: 0 };
-  return refreshHourlyRollups(db, missingHours, updatedAtIso);
+  return refreshHourlyRollups(db, missingHours, updatedAtIso, controllerId);
 }
 
-export function pruneHourlyRollups(db, { retentionDays = 90 } = {}) {
+export function pruneHourlyRollups(db, { retentionDays = 90, controllerId = null } = {}) {
   const cutoff = new Date(Date.now() - retentionDays * 86400 * 1000).toISOString();
+  if (controllerId) {
+    const c1 = db
+      .prepare("DELETE FROM traffic_flow_rollups_hourly WHERE controller_id = ? AND hour_utc < ?")
+      .run(controllerId, cutoff).changes;
+    const c2 = db
+      .prepare("DELETE FROM client_traffic_hourly WHERE controller_id = ? AND hour_utc < ?")
+      .run(controllerId, cutoff).changes;
+    return c1 + c2;
+  }
   const c1 = db.prepare("DELETE FROM traffic_flow_rollups_hourly WHERE hour_utc < ?").run(cutoff).changes;
   const c2 = db.prepare("DELETE FROM client_traffic_hourly WHERE hour_utc < ?").run(cutoff).changes;
   return c1 + c2;
 }
 
-export function computeFlowCoverage(db, { from, to, siteId, flowSiteId } = {}) {
+export function computeFlowCoverage(db, { from, to, siteId, flowSiteId, controllerId = "ctrl-primary" } = {}) {
   const fromMs = Date.parse(from);
   const toMs = Date.parse(to);
   const spanSec = Number.isFinite(fromMs) && Number.isFinite(toMs) ? Math.max(1, (toMs - fromMs) / 1000) : 3600;
   const bucketSec = spanSec <= 6 * 3600 ? 60 : 300;
 
-  const flowParams = [from, to];
+  const flowParams = [controllerId, from, to];
   let flowSiteClause = "";
   if (flowSiteId) {
     flowSiteClause = " AND site_id = ?";
@@ -280,13 +305,13 @@ export function computeFlowCoverage(db, { from, to, siteId, flowSiteId } = {}) {
       `SELECT COUNT(*) AS cnt,
               SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
        FROM traffic_flows
-       WHERE observed_at_utc >= ? AND observed_at_utc < ?${flowSiteClause}`
+       WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?${flowSiteClause}`
     )
     .get(...flowParams);
 
   let flowBytes = Number(flowRow?.cnt ?? 0) > 0 ? Number(flowRow.total_bytes ?? 0) : null;
   if (flowBytes === null) {
-    const rollupParams = [from, to];
+    const rollupParams = [controllerId, from, to];
     let rollupSiteClause = "";
     if (flowSiteId) {
       rollupSiteClause = " AND site_id = ?";
@@ -297,7 +322,7 @@ export function computeFlowCoverage(db, { from, to, siteId, flowSiteId } = {}) {
         `SELECT COUNT(*) AS cnt,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flow_rollups_hourly
-         WHERE hour_utc >= ? AND hour_utc < ?${rollupSiteClause}`
+         WHERE controller_id = ? AND hour_utc >= ? AND hour_utc < ?${rollupSiteClause}`
       )
       .get(...rollupParams);
     if (Number(rRow?.cnt ?? 0) > 0) {
@@ -305,7 +330,7 @@ export function computeFlowCoverage(db, { from, to, siteId, flowSiteId } = {}) {
     }
   }
 
-  const wanParams = [bucketSec, from, to];
+  const wanParams = [bucketSec, controllerId, from, to];
   let wanSiteClause = "";
   if (siteId && siteId !== "all") {
     wanSiteClause = " AND site_id = ?";
@@ -321,7 +346,7 @@ export function computeFlowCoverage(db, { from, to, siteId, flowSiteId } = {}) {
            CAST(strftime('%s', time) AS INTEGER) / CAST(? AS INTEGER) AS bucket_idx,
            (AVG(COALESCE(rx_bytes_per_second, 0)) + AVG(COALESCE(tx_bytes_per_second, 0))) AS avg_rate
          FROM wan_metrics
-         WHERE time >= ? AND time < ?${wanSiteClause}
+         WHERE controller_id = ? AND time >= ? AND time < ?${wanSiteClause}
          GROUP BY bucket_idx
        )`
     )

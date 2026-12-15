@@ -11,12 +11,13 @@ import { formatBytes, formatDuration, formatTimestamp } from "@/lib/formatters";
 import type { ConversationRecord } from "@/types/network";
 
 export function ConversationsPage() {
-  const { siteId, range, useUtc } = useGlobalFilters();
+  const { siteId, range, useUtc, managedDeviceId } = useGlobalFilters();
   const [selected, setSelected] = useState<ConversationRecord | null>(null);
 
   const query = useQuery({
-    queryKey: ["conversations", siteId, range],
+    queryKey: ["conversations", managedDeviceId, siteId, range],
     queryFn: () => apiClient.getConversations(siteId, range),
+    enabled: Boolean(managedDeviceId),
   });
 
   const columns: ColumnDef<ConversationRecord, unknown>[] = [

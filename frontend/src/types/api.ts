@@ -13,6 +13,9 @@ export interface ApiMeta {
   from: string;
   to: string;
   interval?: string;
+  controller_id?: string;
+  default_device_id?: string | null;
+  selected_device_id?: string | null;
   source: string;
   observed_at: string | null;
   ingested_at?: string | null;
@@ -30,4 +33,5 @@ export interface ApiResponse<T> {
 export interface GlobalFilterParams {
   range: TimeRangePreset;
   siteId: string;
+  managedDeviceId?: string | null;
 }

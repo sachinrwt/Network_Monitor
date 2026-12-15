@@ -6,22 +6,25 @@ import { PageHeader } from "@/components/layout/AppShell";
 import { PageTabs } from "@/components/layout/PageTabs";
 import { DataQualityBanner, StatusBadge } from "@/components/status/StatusBadges";
 import { DataTable } from "@/components/tables/DataTable";
+import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
 import { DEVICE_SECTION_TABS } from "@/lib/navigation";
 import type { InventoryDeviceRow } from "@/types/network";
 
 export function DeviceInventoryPage() {
   const navigate = useNavigate();
+  const { managedDeviceId } = useGlobalFilters();
   const [roleFilter, setRoleFilter] = useState("");
   const [onlineFilter, setOnlineFilter] = useState("");
 
   const query = useQuery({
-    queryKey: ["inventory-devices", roleFilter, onlineFilter],
+    queryKey: ["inventory-devices", managedDeviceId, roleFilter, onlineFilter],
     queryFn: () =>
       apiClient.getInventoryDevices({
         role: roleFilter || undefined,
         online: onlineFilter || undefined,
       }),
+    enabled: Boolean(managedDeviceId),
   });
 
   const rows = query.data?.data ?? [];

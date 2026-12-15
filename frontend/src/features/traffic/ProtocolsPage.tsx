@@ -6,11 +6,12 @@ import { apiClient } from "@/lib/api-client";
 import { formatBytes } from "@/lib/formatters";
 
 export function ProtocolsPage() {
-  const { range, siteId } = useGlobalFilters();
+  const { range, siteId, managedDeviceId } = useGlobalFilters();
 
   const query = useQuery({
-    queryKey: ["protocol-breakdown", range, siteId],
+    queryKey: ["protocol-breakdown", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getProtocolBreakdown(range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

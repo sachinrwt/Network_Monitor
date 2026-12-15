@@ -290,30 +290,31 @@ test("FlowSyncManager deduplicates flows, enforces retention/maxRows cap, evalua
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${srv.address().port}`;
 
+    const authHeaders = { "X-User-Role": "administrator" };
     try {
-      const flowsRes = await (await fetch(`${base}/api/v1/traffic/flows?range=1h&action=blocked`)).json();
+      const flowsRes = await (await fetch(`${base}/api/v1/traffic/flows?range=1h&action=blocked`, { headers: authHeaders })).json();
       assert.equal(flowsRes.data.length, 2);
 
-      const ttRes = await (await fetch(`${base}/api/v1/traffic/top-talkers?range=1h`)).json();
+      const ttRes = await (await fetch(`${base}/api/v1/traffic/top-talkers?range=1h`, { headers: authHeaders })).json();
       assert.equal(ttRes.data.client_traffic_available, true);
       assert.equal(ttRes.data.clients[0].hostname, "Host1");
       assert.equal(ttRes.data.clients[0].rx_bytes, 4000);
 
-      const appsRes = await (await fetch(`${base}/api/v1/traffic/applications?range=1h`)).json();
+      const appsRes = await (await fetch(`${base}/api/v1/traffic/applications?range=1h`, { headers: authHeaders })).json();
       assert.equal(appsRes.data.usage_available, true);
       assert.equal(appsRes.data.applications[0].app_name, "Google Services");
 
-      const sysRes = await (await fetch(`${base}/api/v1/security/system-log?range=24h`)).json();
+      const sysRes = await (await fetch(`${base}/api/v1/security/system-log?range=24h`, { headers: authHeaders })).json();
       assert.equal(sysRes.data.length, 1);
       assert.equal(sysRes.data[0].message, "Host1 connected");
 
-      const alertsRes = await (await fetch(`${base}/api/v1/alerts`)).json();
+      const alertsRes = await (await fetch(`${base}/api/v1/alerts`, { headers: authHeaders })).json();
       assert.equal(alertsRes.data.length, 2);
 
       const ackRes = await (
         await fetch(`${base}/api/v1/alerts`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...authHeaders },
           body: JSON.stringify({ id: alertsRes.data[0].id, status: "acknowledged", owner: "NetOps" }),
         })
       ).json();

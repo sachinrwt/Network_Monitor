@@ -69,11 +69,12 @@ function requestJson(fullUrl, { headers = {}, verifyTls = true, timeoutMs = 1500
 }
 
 export class UniFiIntegrationClient {
-  constructor({ host, apiKey, verifyTls = true, pageSize = 200 }) {
+  constructor({ host, apiKey, verifyTls = true, pageSize = 200, timeoutMs = 15000 }) {
     this.host = host.replace(/\/+$/, "");
     this.apiKey = apiKey;
     this.verifyTls = verifyTls;
     this.pageSize = pageSize;
+    this.timeoutMs = timeoutMs;
   }
 
   async getPage(path, { offset = 0, limit = this.pageSize } = {}) {
@@ -83,6 +84,7 @@ export class UniFiIntegrationClient {
     const { body } = await requestJson(url, {
       headers: { "X-API-Key": this.apiKey },
       verifyTls: this.verifyTls,
+      timeoutMs: this.timeoutMs,
     });
     return body;
   }

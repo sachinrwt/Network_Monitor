@@ -15,11 +15,12 @@ import { formatBitsPerSec, formatDuration, formatTimestamp } from "@/lib/formatt
 import { DIAGNOSTICS_SECTION_TABS } from "@/lib/navigation";
 
 export function DataDiagnosticsPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
 
   const query = useQuery({
-    queryKey: ["diagnostics-validation", siteId],
+    queryKey: ["diagnostics-validation", managedDeviceId, siteId],
     queryFn: () => apiClient.getValidation(siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

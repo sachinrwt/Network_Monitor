@@ -450,7 +450,9 @@ test("Evidence precedence, DNS-to-flow correlation, shared-CDN ambiguity, unknow
       assert.equal(lookupRow.dns_only_count, 1);
 
       // Diagnostics reflects health & unmatched DNS count
-      const rDiag = await fetch(`${baseUrl}/api/v1/diagnostics/domain-visibility`);
+      const rDiag = await fetch(`${baseUrl}/api/v1/diagnostics/domain-visibility`, {
+        headers: { "X-User-Role": "investigator" },
+      });
       assert.equal(rDiag.status, 200);
       const diagJson = await rDiag.json();
       assert.equal(diagJson.data.dns_source.resolver_type, "adguard");

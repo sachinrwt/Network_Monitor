@@ -10,28 +10,35 @@ import { formatBitsPerSec, formatBytes } from "@/lib/formatters";
 import type { ThroughputPoint } from "@/types/network";
 
 export function LiveMonitorPage() {
-  const { siteId, useUtc, darkMode } = useGlobalFilters();
+  const { siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const [paused, setPaused] = useState(false);
   const [streamDisconnected, setStreamDisconnected] = useState(false);
   const [vlanFilter, setVlanFilter] = useState<string>("all");
   const [direction, setDirection] = useState<"both" | "rx" | "tx">("both");
   const [liveSeries, setLiveSeries] = useState<ThroughputPoint[]>([]);
 
+  useEffect(() => {
+    setLiveSeries([]);
+  }, [managedDeviceId]);
+
   const tsQuery = useQuery({
-    queryKey: ["timeseries", "live", siteId],
+    queryKey: ["timeseries", managedDeviceId, "live", siteId],
     queryFn: () => apiClient.getTimeseries("live", siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: paused ? false : streamDisconnected ? 15_000 : 2_000,
   });
 
   const convQuery = useQuery({
-    queryKey: ["conversations", siteId, "live"],
+    queryKey: ["conversations", managedDeviceId, siteId, "live"],
     queryFn: () => apiClient.getConversations(siteId, "live"),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: paused ? false : 4_000,
   });
 
   const vlansQuery = useQuery({
-    queryKey: ["vlans", siteId],
+    queryKey: ["vlans", managedDeviceId, siteId],
     queryFn: () => apiClient.getVlans(siteId),
+    enabled: Boolean(managedDeviceId),
   });
 
   useEffect(() => {

@@ -8,20 +8,21 @@ import { apiClient } from "@/lib/api-client";
 import { formatBytes, formatTimestamp } from "@/lib/formatters";
 
 export function SecurityPosturePage() {
-  const { range, siteId, useUtc } = useGlobalFilters();
+  const { range, siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const queryClient = useQueryClient();
   const [actionFilter, setActionFilter] = useState("");
   const [search, setSearch] = useState("");
 
   const query = useQuery({
-    queryKey: ["security-posture", range, siteId, actionFilter, search],
+    queryKey: ["security-posture", managedDeviceId, range, siteId, actionFilter, search],
     queryFn: () => apiClient.getSecurityPosture(range, siteId, { action: actionFilter, search }),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 
   const syncMut = useMutation({
     mutationFn: () => apiClient.triggerSecuritySync(),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["security-posture"] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["security-posture", managedDeviceId] }),
   });
 
   if (query.isError) {

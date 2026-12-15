@@ -115,6 +115,7 @@ export function normalizeSubsystemHealth(rawSubsystems, siteId, observedAt) {
 
 export class FlowSyncManager {
   constructor({
+    controllerId = "ctrl-primary",
     getLocalClient,
     store,
     intervalSec = 60,
@@ -127,6 +128,7 @@ export class FlowSyncManager {
     onSynced = null,
     now = () => new Date(),
   }) {
+    this.controllerId = controllerId;
     this.getLocalClient = getLocalClient;
     this.store = store;
     this.intervalSec = intervalSec;
@@ -164,19 +166,20 @@ export class FlowSyncManager {
   }
 
   evaluateAlertRules(siteId, observedAt) {
-    const rules = this.store.queryAlertRules().filter((r) => r.enabled === 1);
+    const rules = this.store.queryAlertRules(this.controllerId).filter((r) => r.enabled === 1);
     let triggered = 0;
 
     for (const rule of rules) {
       if (rule.metric_type === "device_offline") {
         const offlineDevs = this.store.db
-          .prepare("SELECT id, name, ip FROM devices WHERE state = 'offline'")
-          .all();
+          .prepare("SELECT id, name, ip FROM devices WHERE controller_id = ? AND state = 'offline'")
+          .all(this.controllerId);
         const activeTargets = [];
         for (const d of offlineDevs) {
           const target = `${d.name}${d.ip ? ` (${d.ip})` : ""}`;
           activeTargets.push(target);
           const res = this.store.upsertAlertEvent({
+            controllerId: this.controllerId,
             rule_id: rule.rule_id,
             site_id: siteId,
             severity: rule.severity,
@@ -187,22 +190,32 @@ export class FlowSyncManager {
           });
           if (res.created) triggered += 1;
         }
-        this.store.resolveClearedAlerts({ rule_id: rule.rule_id, activeTargets, observedAt });
+        this.store.resolveClearedAlerts({
+          controllerId: this.controllerId,
+          rule_id: rule.rule_id,
+          activeTargets,
+          observedAt,
+        });
       } else if (rule.metric_type === "high_cpu") {
         const latestDevs = this.store.db
           .prepare(
             `SELECT d.id, d.name, d.ip, m.cpu_percent
              FROM devices d
-             JOIN device_metrics m ON m.device_id = d.id
-             WHERE m.time = (SELECT MAX(m2.time) FROM device_metrics m2 WHERE m2.device_id = d.id)
+             JOIN device_metrics m ON m.controller_id = d.controller_id AND m.device_id = d.id
+             WHERE d.controller_id = ?
+               AND m.time = (
+                 SELECT MAX(m2.time) FROM device_metrics m2
+                 WHERE m2.controller_id = d.controller_id AND m2.device_id = d.id
+               )
                AND m.cpu_percent >= ?`
           )
-          .all(rule.threshold_value);
+          .all(this.controllerId, rule.threshold_value);
         const activeTargets = [];
         for (const d of latestDevs) {
           const target = `${d.name}${d.ip ? ` (${d.ip})` : ""}`;
           activeTargets.push(target);
           const res = this.store.upsertAlertEvent({
+            controllerId: this.controllerId,
             rule_id: rule.rule_id,
             site_id: siteId,
             severity: rule.severity,
@@ -213,7 +226,12 @@ export class FlowSyncManager {
           });
           if (res.created) triggered += 1;
         }
-        this.store.resolveClearedAlerts({ rule_id: rule.rule_id, activeTargets, observedAt });
+        this.store.resolveClearedAlerts({
+          controllerId: this.controllerId,
+          rule_id: rule.rule_id,
+          activeTargets,
+          observedAt,
+        });
       } else if (rule.metric_type === "blocked_flow_spike") {
         const sinceIso = new Date(
           Date.parse(observedAt) - rule.window_minutes * 60_000
@@ -222,16 +240,17 @@ export class FlowSyncManager {
           .prepare(
             `SELECT client_mac, COALESCE(MAX(client_name), client_mac) AS label, COUNT(*) AS cnt
              FROM traffic_flows
-             WHERE action = 'blocked' AND observed_at_utc >= ? AND client_mac IS NOT NULL
+             WHERE controller_id = ? AND action = 'blocked' AND observed_at_utc >= ? AND client_mac IS NOT NULL
              GROUP BY client_mac
              HAVING cnt >= ?`
           )
-          .all(sinceIso, rule.threshold_value);
+          .all(this.controllerId, sinceIso, rule.threshold_value);
         const activeTargets = [];
         for (const s of spikes) {
           const target = `${s.label} (${s.client_mac})`;
           activeTargets.push(target);
           const res = this.store.upsertAlertEvent({
+            controllerId: this.controllerId,
             rule_id: rule.rule_id,
             site_id: siteId,
             severity: rule.severity,
@@ -242,7 +261,12 @@ export class FlowSyncManager {
           });
           if (res.created) triggered += 1;
         }
-        this.store.resolveClearedAlerts({ rule_id: rule.rule_id, activeTargets, observedAt });
+        this.store.resolveClearedAlerts({
+          controllerId: this.controllerId,
+          rule_id: rule.rule_id,
+          activeTargets,
+          observedAt,
+        });
       }
     }
 
@@ -265,7 +289,7 @@ export class FlowSyncManager {
     const nowDate = this.now();
     const nowMs = nowDate.getTime();
     const observedAt = nowDate.toISOString();
-    const runId = this.store.startFlowSyncRun(observedAt);
+    const runId = this.store.startFlowSyncRun(observedAt, this.controllerId);
     const errors = [];
 
     let flowsInserted = 0;
@@ -284,7 +308,8 @@ export class FlowSyncManager {
           baseDelayMs: this.baseDelayMs,
         });
         this.store.insertSubsystemHealthSamples(
-          normalizeSubsystemHealth(healthRes.value, siteId, observedAt)
+          normalizeSubsystemHealth(healthRes.value, siteId, observedAt),
+          this.controllerId
         );
       } catch (err) {
         errors.push(`health: ${err.message}`);
@@ -298,6 +323,7 @@ export class FlowSyncManager {
         });
         if (statsRes.value && typeof statsRes.value === "object") {
           this.store.insertFlowStatsSnapshot({
+            controllerId: this.controllerId,
             observedAt,
             siteId,
             period: "DAY",
@@ -311,7 +337,7 @@ export class FlowSyncManager {
       // 3. v2 Per-flow records (paginated, bounded)
       try {
         const { apps, cats } = this.store.getDpiLookupMaps();
-        const customAppRules = this.store.queryCustomAppRules();
+        const customAppRules = this.store.queryCustomAppRules(this.controllerId);
         const pageSize = 200;
         for (let page = 0; page < this.maxFlowPagesPerSync; page += 1) {
           const flowsRes = await retryWithBackoff(
@@ -334,17 +360,22 @@ export class FlowSyncManager {
               fallbackIso: observedAt,
             })
           );
-          const res = this.store.insertTrafficFlows(normalized);
+          const res = this.store.insertTrafficFlows(normalized, { controllerId: this.controllerId });
           flowsInserted += res.inserted;
           flowsUpdated += res.updated ?? 0;
           if (batch.length < pageSize) break;
         }
         flowsPruned = this.store.pruneTrafficFlows({
+          controllerId: this.controllerId,
           retentionDays: this.retentionDays,
           maxRows: this.maxRows,
         });
-        this.store.pruneHourlyRollups({ retentionDays: this.rollupRetentionDays });
+        this.store.pruneHourlyRollups({
+          controllerId: this.controllerId,
+          retentionDays: this.rollupRetentionDays,
+        });
         this.store.pruneDomainVisibility({
+          controllerId: this.controllerId,
           observationRetentionDays: Number(process.env.DOMAIN_OBSERVATION_RETENTION_DAYS || 30),
           ipHistoryRetentionDays: Number(process.env.IP_HISTORY_RETENTION_DAYS || 90),
         });
@@ -367,7 +398,7 @@ export class FlowSyncManager {
         const normalizedLogs = logRes.value.map((e) =>
           normalizeSystemLogEvent(e, siteId, observedAt)
         );
-        syslogInserted = this.store.insertSystemLogEvents(normalizedLogs);
+        syslogInserted = this.store.insertSystemLogEvents(normalizedLogs, this.controllerId);
       } catch (err) {
         errors.push(`system-log: ${err.message}`);
       }
@@ -379,7 +410,12 @@ export class FlowSyncManager {
             maxRetries: this.maxRetries,
             baseDelayMs: this.baseDelayMs,
           });
-          this.store.recordV2ClientCounterSnapshots(activeClientsRes.value, siteId, observedAt);
+          this.store.recordV2ClientCounterSnapshots(
+            activeClientsRes.value,
+            siteId,
+            observedAt,
+            this.controllerId
+          );
         } catch (err) {
           errors.push(`clients-active: ${err.message}`);
         }
@@ -391,7 +427,7 @@ export class FlowSyncManager {
         nowMs - this.lastPolicySyncAtMs >= 300_000
       ) {
         try {
-          const secRunId = this.store.startSecuritySyncRun(observedAt);
+          const secRunId = this.store.startSecuritySyncRun(observedAt, this.controllerId);
           const fwRes = await retryWithBackoff(() => client.getFirewallPolicies(), {
             maxRetries: this.maxRetries,
             baseDelayMs: this.baseDelayMs,
@@ -399,7 +435,7 @@ export class FlowSyncManager {
           const normalizedPolicies = (fwRes.value ?? []).map((p) =>
             normalizeFirewallPolicy(p, siteId, observedAt)
           );
-          const upserted = this.store.upsertFirewallPolicies(normalizedPolicies);
+          const upserted = this.store.upsertFirewallPolicies(normalizedPolicies, this.controllerId);
           this.store.finishSecuritySyncRun(secRunId, {
             finishedAt: this.now().toISOString(),
             status: "ok",

@@ -17,15 +17,16 @@ import type { HistoryRange } from "@/types/network";
 const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 
 export function TrafficFlowsPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [action, setAction] = useState("");
   const [search, setSearch] = useState("");
   const [syncing, setSyncing] = useState(false);
 
   const query = useQuery({
-    queryKey: ["traffic-flows", range, action, search],
+    queryKey: ["traffic-flows", managedDeviceId, range, action, search],
     queryFn: () => apiClient.getTrafficFlows({ range, action: action || undefined, search, limit: 150 }),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

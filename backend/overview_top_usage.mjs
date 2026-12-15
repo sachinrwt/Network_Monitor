@@ -96,8 +96,15 @@ export class OverviewTopUsageService {
     this.cache = new Map();
   }
 
-  invalidateCache() {
-    this.cache.clear();
+  invalidateCache(controllerId = null) {
+    if (!controllerId) {
+      this.cache.clear();
+      return;
+    }
+    const needle = `"controllerId":"${controllerId}"`;
+    for (const key of this.cache.keys()) {
+      if (key.includes(needle)) this.cache.delete(key);
+    }
   }
 
   getCached(key) {
@@ -118,8 +125,8 @@ export class OverviewTopUsageService {
     this.cache.set(key, { createdAt: Date.now(), value });
   }
 
-  resolveDataSource({ from, to, flowSiteId }) {
-    const params = [from, to];
+  resolveDataSource({ from, to, flowSiteId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND site_id = ?";
@@ -127,13 +134,13 @@ export class OverviewTopUsageService {
     }
 
     const globalOldestRow = this.store.db
-      .prepare(`SELECT MIN(observed_at_utc) AS oldest FROM traffic_flows WHERE 1=1${siteClause}`)
-      .get(...(flowSiteId ? [flowSiteId] : []));
+      .prepare(`SELECT MIN(observed_at_utc) AS oldest FROM traffic_flows WHERE controller_id = ?${siteClause}`)
+      .get(...(flowSiteId ? [controllerId, flowSiteId] : [controllerId]));
     const rawCountRow = this.store.db
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc < ?${siteClause}`
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?${siteClause}`
       )
       .get(...params);
 
@@ -147,9 +154,9 @@ export class OverviewTopUsageService {
         .prepare(
           `SELECT COUNT(*) AS cnt
            FROM traffic_flow_rollups_hourly
-           WHERE hour_utc >= ? AND hour_utc < ?${siteClause}`
+           WHERE controller_id = ? AND hour_utc >= ? AND hour_utc < ?${siteClause}`
         )
-        .get(from, oldestHour, ...(flowSiteId ? [flowSiteId] : []));
+        .get(controllerId, from, oldestHour, ...(flowSiteId ? [flowSiteId] : []));
       if (Number(rollupBeforeRaw?.cnt ?? 0) > 0) {
         return "hourly_rollup";
       }
@@ -161,7 +168,7 @@ export class OverviewTopUsageService {
       .prepare(
         `SELECT COUNT(*) AS cnt
          FROM traffic_flow_rollups_hourly
-         WHERE hour_utc >= ? AND hour_utc < ?${siteClause}`
+         WHERE controller_id = ? AND hour_utc >= ? AND hour_utc < ?${siteClause}`
       )
       .get(...params);
     if (Number(rollupAny?.cnt ?? 0) > 0) return "hourly_rollup";
@@ -176,21 +183,26 @@ export class OverviewTopUsageService {
     network = "",
     appFilter = "",
     clientFilter = "",
+    apFilter = "",
     siteId = "default",
     resolvedSiteId = "default",
+    controllerId = "ctrl-primary",
     limit = 10,
     includeUsers = true,
   }) {
     const cleanLimit = Math.min(25, Math.max(1, Number(limit) || 10));
     const cleanMetric = metric === "rx" || metric === "tx" ? metric : "total";
-    const flowSiteId = this.store.resolveFlowSiteFilter(resolvedSiteId);
+    const cleanApFilter = String(apFilter || "").trim();
+    const flowSiteId = this.store.resolveFlowSiteFilter(resolvedSiteId, controllerId);
     const cacheKey = JSON.stringify({
+      controllerId,
       from,
       to,
       cleanMetric,
       network: network || "",
       appFilter: appFilter || "",
       clientFilter: clientFilter || "",
+      apFilter: cleanApFilter,
       flowSiteId: flowSiteId || "all",
       cleanLimit,
       includeUsers,
@@ -201,7 +213,7 @@ export class OverviewTopUsageService {
 
     const fromMs = Date.parse(from);
     const toMs = Date.parse(to);
-    const resolution = this.resolveDataSource({ from, to, flowSiteId });
+    const resolution = this.resolveDataSource({ from, to, flowSiteId, controllerId });
     const bucketSeconds = chooseBucketSeconds(fromMs, toMs, resolution === "unavailable" ? "flow" : resolution);
     const bucketMs = bucketSeconds * 1000;
     const bucketCount = Math.max(1, Math.ceil((toMs - fromMs) / bucketMs));
@@ -214,6 +226,7 @@ export class OverviewTopUsageService {
       to,
       siteId: resolvedSiteId,
       flowSiteId,
+      controllerId,
     });
 
     if (resolution === "unavailable") {
@@ -225,6 +238,10 @@ export class OverviewTopUsageService {
         metric: cleanMetric,
         coverage,
         totals: { bytes_rx: null, bytes_tx: null },
+        summary_counts: {
+          active_users: 0,
+          applications_observed: 0,
+        },
         networks: [],
         applications: [],
         other_applications: { bytes_rx: 0, bytes_tx: 0, share_pct: 0 },
@@ -241,8 +258,8 @@ export class OverviewTopUsageService {
 
     const records =
       resolution === "flow"
-        ? this.loadRawRecords({ from, to, flowSiteId, includeDestinations: false })
-        : this.loadRollupRecords({ from, to, flowSiteId });
+        ? this.loadRawRecords({ from, to, flowSiteId, controllerId, includeDestinations: false })
+        : this.loadRollupRecords({ from, to, flowSiteId, controllerId });
 
     // Discover available VLAN/network options from observed records
     const networkMap = new Map();
@@ -265,7 +282,11 @@ export class OverviewTopUsageService {
     }
     const networks = [...networkMap.values()].sort((a, b) => a.name.localeCompare(b.name));
 
-    const netRecords = records.filter((r) => matchesNetworkFilter(r, network));
+    const netRecords = records.filter(
+      (r) =>
+        matchesNetworkFilter(r, network) &&
+        (!cleanApFilter || (r.ap_device_id && r.ap_device_id === cleanApFilter))
+    );
     const appNeedle = String(appFilter || "").trim().toLowerCase();
     const clientNeedle = String(clientFilter || "").trim().toLowerCase();
 
@@ -448,6 +469,7 @@ export class OverviewTopUsageService {
     let user_series = null;
     let user_app_matrix = null;
 
+    let sortedUsersLength = 0;
     if (includeUsers) {
       const sortedUsers = [...userMap.values()].sort(
         (a, b) =>
@@ -455,6 +477,7 @@ export class OverviewTopUsageService {
             getMetricBytes(a.bytes_rx, a.bytes_tx, cleanMetric) ||
           b.flows - a.flows
       );
+      sortedUsersLength = sortedUsers.length;
 
       const userTotalMetric = sortedUsers.reduce(
         (sum, u) => sum + getMetricBytes(u.bytes_rx, u.bytes_tx, cleanMetric),
@@ -528,6 +551,10 @@ export class OverviewTopUsageService {
         bytes_rx: totalRx,
         bytes_tx: totalTx,
       },
+      summary_counts: {
+        active_users: includeUsers ? sortedUsersLength : null,
+        applications_observed: sortedApps.length,
+      },
       networks,
       applications,
       other_applications,
@@ -552,11 +579,12 @@ export class OverviewTopUsageService {
     to,
     metric = "total",
     resolvedSiteId = "default",
+    controllerId = "ctrl-primary",
   }) {
     const cleanMetric = metric === "rx" || metric === "tx" ? metric : "total";
-    const flowSiteId = this.store.resolveFlowSiteFilter(resolvedSiteId);
+    const flowSiteId = this.store.resolveFlowSiteFilter(resolvedSiteId, controllerId);
     const mac = String(clientId || "").trim().toLowerCase();
-    const resolution = this.resolveDataSource({ from, to, flowSiteId });
+    const resolution = this.resolveDataSource({ from, to, flowSiteId, controllerId });
     const fromMs = Date.parse(from);
     const toMs = Date.parse(to);
     const bucketSeconds = chooseBucketSeconds(fromMs, toMs, resolution === "unavailable" ? "flow" : resolution);
@@ -583,8 +611,8 @@ export class OverviewTopUsageService {
 
     const records =
       resolution === "flow"
-        ? this.loadRawRecords({ from, to, flowSiteId, clientMac: mac, includeDestinations: true })
-        : this.loadRollupRecords({ from, to, flowSiteId, clientMac: mac });
+        ? this.loadRawRecords({ from, to, flowSiteId, controllerId, clientMac: mac, includeDestinations: true })
+        : this.loadRollupRecords({ from, to, flowSiteId, controllerId, clientMac: mac });
 
     if (records.length === 0) {
       return {
@@ -761,30 +789,49 @@ export class OverviewTopUsageService {
     };
   }
 
-  preloadMetaMaps() {
+  preloadMetaMaps(controllerId = "ctrl-primary") {
     const netNameById = new Map();
-    for (const row of this.store.db.prepare("SELECT network_id, name FROM network_inventory").all()) {
+    for (const row of this.store.db.prepare("SELECT network_id, name FROM network_inventory WHERE controller_id = ?").all(controllerId)) {
       if (row.network_id) netNameById.set(row.network_id, row.name || null);
     }
-    const assocByKey = new Map();
+    const apByMac = new Map();
     for (const row of this.store.db
-      .prepare("SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id FROM client_association")
-      .all()) {
+      .prepare("SELECT device_id, LOWER(mac) AS mac, name FROM device_inventory WHERE controller_id = ? AND LOWER(COALESCE(role, '')) = 'ap'")
+      .all(controllerId)) {
       if (row.mac) {
-        assocByKey.set(`${row.site_id}|${row.mac}`, {
-          hostname: row.hostname || null,
-          vlan_id: row.vlan_id !== null && row.vlan_id !== undefined ? Number(row.vlan_id) : null,
-          network_name: row.network_id ? netNameById.get(row.network_id) || null : null,
+        apByMac.set(row.mac, {
+          device_id: row.device_id,
+          name: row.name || row.device_id,
         });
       }
     }
-    return { assocByKey };
+    const assocByKey = new Map();
+    const assocByMac = new Map();
+    for (const row of this.store.db
+      .prepare(
+        "SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id, LOWER(ap_mac) AS ap_mac, is_wired, last_seen_utc FROM client_association WHERE controller_id = ? ORDER BY last_seen_utc DESC"
+      )
+      .all(controllerId)) {
+      if (row.mac) {
+        const entry = {
+          hostname: row.hostname || null,
+          vlan_id: row.vlan_id !== null && row.vlan_id !== undefined ? Number(row.vlan_id) : null,
+          network_name: row.network_id ? netNameById.get(row.network_id) || null : null,
+          ap_mac: row.ap_mac || null,
+          is_wired: Number(row.is_wired) === 1,
+        };
+        const siteKey = `${row.site_id}|${row.mac}`;
+        if (!assocByKey.has(siteKey)) assocByKey.set(siteKey, entry);
+        if (!assocByMac.has(row.mac)) assocByMac.set(row.mac, entry);
+      }
+    }
+    return { assocByKey, assocByMac, apByMac };
   }
 
-  loadRawRecords({ from, to, flowSiteId, clientMac = null, includeDestinations = false }) {
+  loadRawRecords({ from, to, flowSiteId, controllerId = "ctrl-primary", clientMac = null, includeDestinations = false }) {
     const toExtended = new Date(Date.parse(to) + 2 * 3600_000).toISOString();
-    const params = [from, toExtended];
-    let clauses = "tf.observed_at_utc >= ? AND tf.observed_at_utc < ?";
+    const params = [controllerId, from, toExtended];
+    let clauses = "tf.controller_id = ? AND tf.observed_at_utc >= ? AND tf.observed_at_utc < ?";
     if (flowSiteId) {
       clauses += " AND tf.site_id = ?";
       params.push(flowSiteId);
@@ -817,19 +864,24 @@ export class OverviewTopUsageService {
       )
       .all(...params);
 
-    const { assocByKey } = this.preloadMetaMaps();
+    const { assocByKey, assocByMac, apByMac } = this.preloadMetaMaps(controllerId);
     for (const r of rows) {
-      const assoc = r.client_mac ? assocByKey.get(`${r.site_id || "default"}|${r.client_mac}`) : null;
+      const assoc = r.client_mac
+        ? assocByKey.get(`${r.site_id || "default"}|${r.client_mac}`) || assocByMac.get(r.client_mac)
+        : null;
       r.client_name = assoc?.hostname || r.client_name || r.client_ip || r.client_mac || null;
       r.vlan_id = assoc?.vlan_id ?? null;
       r.network_name = assoc?.network_name || r.wan_network || null;
+      const ap = assoc && !assoc.is_wired && assoc.ap_mac ? apByMac.get(assoc.ap_mac) : null;
+      r.ap_device_id = ap?.device_id ?? null;
+      r.ap_name = ap?.name ?? null;
     }
     return rows;
   }
 
-  loadRollupRecords({ from, to, flowSiteId, clientMac = null }) {
-    const params = [from, to];
-    let clauses = "r.hour_utc >= ? AND r.hour_utc < ?";
+  loadRollupRecords({ from, to, flowSiteId, controllerId = "ctrl-primary", clientMac = null }) {
+    const params = [controllerId, from, to];
+    let clauses = "r.controller_id = ? AND r.hour_utc >= ? AND r.hour_utc < ?";
     if (flowSiteId) {
       clauses += " AND r.site_id = ?";
       params.push(flowSiteId);
@@ -838,9 +890,10 @@ export class OverviewTopUsageService {
       clauses += " AND LOWER(r.client_mac) = ?";
       params.push(clientMac.toLowerCase());
     }
-    return this.store.db
+    const rows = this.store.db
       .prepare(
         `SELECT
+           r.site_id,
            r.hour_utc,
            LOWER(r.client_mac) AS client_mac,
            COALESCE(ch.client_name, ca.hostname, LOWER(r.client_mac)) AS client_name,
@@ -857,11 +910,22 @@ export class OverviewTopUsageService {
            r.tx_bytes
          FROM traffic_flow_rollups_hourly r
          LEFT JOIN client_traffic_hourly ch
-           ON ch.hour_utc = r.hour_utc AND ch.site_id = r.site_id AND ch.client_mac = r.client_mac
+           ON ch.controller_id = r.controller_id AND ch.hour_utc = r.hour_utc AND ch.site_id = r.site_id AND ch.client_mac = r.client_mac
          LEFT JOIN client_association ca
-           ON LOWER(ca.mac) = LOWER(r.client_mac) AND ca.site_id = r.site_id
+           ON ca.controller_id = r.controller_id AND LOWER(ca.mac) = LOWER(r.client_mac) AND ca.site_id = r.site_id
          WHERE ${clauses}`
       )
       .all(...params);
+
+    const { assocByKey, assocByMac, apByMac } = this.preloadMetaMaps(controllerId);
+    for (const r of rows) {
+      const assoc = r.client_mac
+        ? assocByKey.get(`${r.site_id || "default"}|${r.client_mac}`) || assocByMac.get(r.client_mac)
+        : null;
+      const ap = assoc && !assoc.is_wired && assoc.ap_mac ? apByMac.get(assoc.ap_mac) : null;
+      r.ap_device_id = ap?.device_id ?? null;
+      r.ap_name = ap?.name ?? null;
+    }
+    return rows;
   }
 }

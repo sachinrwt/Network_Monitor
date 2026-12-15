@@ -9,13 +9,14 @@ import { apiClient } from "@/lib/api-client";
 import { formatBytes, formatTimestamp } from "@/lib/formatters";
 
 export function DnsTlsPage() {
-  const { range, siteId, useUtc } = useGlobalFilters();
+  const { range, siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [search, setSearch] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
 
   const query = useQuery({
-    queryKey: ["dns-tls", range, siteId, appliedSearch],
+    queryKey: ["dns-tls", managedDeviceId, range, siteId, appliedSearch],
     queryFn: () => apiClient.getDnsTlsMetadata(range, siteId, appliedSearch),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

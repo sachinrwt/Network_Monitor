@@ -80,18 +80,19 @@ export function isFlowClassifiedUnknown(flow) {
   return false;
 }
 
-export function resolveClientByIpAtTime(db, { ip, siteId = "default", observedAtIso }) {
+export function resolveClientByIpAtTime(db, { ip, siteId = "default", controllerId = "ctrl-primary", observedAtIso }) {
   if (!ip) return { clientId: null, mac: null, ambiguous: false, candidates: [] };
   const ts = observedAtIso || new Date().toISOString();
   const minBound = new Date(Date.parse(ts) - CORRELATION_WINDOW_DEFAULTS.ipHistoryGraceSec * 1000).toISOString();
   const siteFilter = siteId && siteId !== "all" ? " AND site_id = ?" : "";
-  const params = siteFilter ? [ip, ts, minBound, siteId] : [ip, ts, minBound];
+  const params = siteFilter ? [controllerId, ip, ts, minBound, siteId] : [controllerId, ip, ts, minBound];
 
   const rows = db
     .prepare(
       `SELECT DISTINCT client_id, mac
        FROM client_ip_history
-       WHERE ip_address = ?
+       WHERE controller_id = ?
+         AND ip_address = ?
          AND first_seen_utc <= ?
          AND last_seen_utc >= ?${siteFilter}`
     )
@@ -117,20 +118,20 @@ export function resolveClientByIpAtTime(db, { ip, siteId = "default", observedAt
   return { clientId: null, mac: null, ambiguous: false, candidates: [] };
 }
 
-export function upsertClientIpHistoryBatch(db, entries = []) {
+export function upsertClientIpHistoryBatch(db, entries = [], { controllerId = "ctrl-primary" } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return { upserted: 0 };
   const selectLatest = db.prepare(`
     SELECT id, last_seen_utc, first_seen_utc
     FROM client_ip_history
-    WHERE ip_address = ? AND client_id = ? AND site_id = ?
+    WHERE controller_id = ? AND ip_address = ? AND client_id = ? AND site_id = ?
     ORDER BY last_seen_utc DESC
     LIMIT 1
   `);
   const insertStmt = db.prepare(`
     INSERT INTO client_ip_history
-      (client_id, mac, ip_address, site_id, vlan_id, network_name, source, first_seen_utc, last_seen_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(ip_address, client_id, site_id, first_seen_utc) DO UPDATE SET
+      (controller_id, client_id, mac, ip_address, site_id, vlan_id, network_name, source, first_seen_utc, last_seen_utc)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(controller_id, ip_address, client_id, site_id, first_seen_utc) DO UPDATE SET
       last_seen_utc = MAX(client_ip_history.last_seen_utc, excluded.last_seen_utc),
       mac = COALESCE(excluded.mac, client_ip_history.mac),
       vlan_id = COALESCE(excluded.vlan_id, client_ip_history.vlan_id),
@@ -148,9 +149,10 @@ export function upsertClientIpHistoryBatch(db, entries = []) {
   let upserted = 0;
   for (const e of entries) {
     if (!e?.client_id || !e?.ip_address || !e?.observed_at_utc) continue;
+    const ctrlId = e.controller_id || controllerId;
     const siteId = e.site_id || "default";
     const ts = e.observed_at_utc;
-    const latest = selectLatest.get(e.ip_address, e.client_id, siteId);
+    const latest = selectLatest.get(ctrlId, e.ip_address, e.client_id, siteId);
     if (latest) {
       const gapMs = Math.abs(Date.parse(ts) - Date.parse(latest.last_seen_utc));
       if (Number.isFinite(gapMs) && gapMs <= 24 * 3600_000) {
@@ -160,6 +162,7 @@ export function upsertClientIpHistoryBatch(db, entries = []) {
       }
     }
     insertStmt.run(
+      ctrlId,
       e.client_id,
       e.mac ?? null,
       e.ip_address,
@@ -287,25 +290,26 @@ export function classifyFlowWithEvidence(
 /**
  * Ingest packet_metadata DNS A/AAAA answers, TLS SNI, and HTTP Host records into domain_observations.
  */
-export function extractPcapDomainObservations(db, { nowIso = new Date().toISOString() } = {}) {
+export function extractPcapDomainObservations(db, { controllerId = "ctrl-primary", nowIso = new Date().toISOString() } = {}) {
   const rows = db
     .prepare(
       `SELECT pm.packet_id, pm.session_id, pm.timestamp_utc, pm.src_ip, pm.dst_ip,
-              pm.dst_port, pm.protocol, pm.layers_json, ps.site_id
+              pm.dst_port, pm.protocol, pm.layers_json, ps.site_id, COALESCE(pm.controller_id, ps.controller_id, ?) AS controller_id
        FROM packet_metadata pm
        LEFT JOIN packet_capture_sessions ps ON ps.session_id = pm.session_id
-       WHERE UPPER(pm.protocol) IN ('DNS', 'HTTP') OR UPPER(pm.protocol) LIKE 'TLS%'`
+       WHERE COALESCE(pm.controller_id, ps.controller_id, ?) = ?
+         AND (UPPER(pm.protocol) IN ('DNS', 'HTTP') OR UPPER(pm.protocol) LIKE 'TLS%')`
     )
-    .all();
+    .all(controllerId, controllerId, controllerId);
 
   const insertStmt = db.prepare(`
     INSERT OR IGNORE INTO domain_observations
-      (observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
+      (controller_id, observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
        observed_at_utc, client_id, client_mac, src_ip, dst_ip, dst_port, protocol,
        site_id, vlan_id, network_name, dns_qtype, dns_rcode, dns_answers_json,
        dns_ttl_sec, tls_version, flow_id, confidence, is_ambiguous, ambiguity_domains_json,
        rx_bytes, tx_bytes, decoder_version, created_at_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   let inserted = 0;
@@ -316,6 +320,7 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
     } catch {
       continue;
     }
+    const ctrlId = row.controller_id || controllerId;
     const siteId = row.site_id || "default";
     for (const layer of layers) {
       const children = Array.isArray(layer?.children) ? layer.children : [];
@@ -339,6 +344,7 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
         const clientInfo = resolveClientByIpAtTime(db, {
           ip: clientSrcIp,
           siteId,
+          controllerId: ctrlId,
           observedAtIso: row.timestamp_utc,
         });
         const obsId = deterministicObservationId([
@@ -348,6 +354,7 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
           msgType,
         ]);
         const res = insertStmt.run(
+          ctrlId,
           obsId,
           normDom,
           String(qnameRaw),
@@ -386,10 +393,12 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
         const clientInfo = resolveClientByIpAtTime(db, {
           ip: row.src_ip,
           siteId,
+          controllerId: ctrlId,
           observedAtIso: row.timestamp_utc,
         });
         const obsId = deterministicObservationId(["pcap_tls_sni", row.packet_id, normDom]);
         const res = insertStmt.run(
+          ctrlId,
           obsId,
           normDom,
           String(sniRaw),
@@ -427,10 +436,12 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
         const clientInfo = resolveClientByIpAtTime(db, {
           ip: row.src_ip,
           siteId,
+          controllerId: ctrlId,
           observedAtIso: row.timestamp_utc,
         });
         const obsId = deterministicObservationId(["pcap_http_host", row.packet_id, normDom]);
         const res = insertStmt.run(
+          ctrlId,
           obsId,
           normDom,
           String(hostRaw),
@@ -474,7 +485,7 @@ export function extractPcapDomainObservations(db, { nowIso = new Date().toISOStr
 export function processFlowsIntoDomainVisibility(
   db,
   flows,
-  { updatedAtIso = new Date().toISOString() } = {}
+  { controllerId = "ctrl-primary", updatedAtIso = new Date().toISOString() } = {}
 ) {
   if (!Array.isArray(flows) || flows.length === 0) {
     return { observationsInserted: 0, unknownClassified: 0, ipHistoryUpserted: 0 };
@@ -482,13 +493,13 @@ export function processFlowsIntoDomainVisibility(
 
   // Load small lookup maps once for O(1) enrichment
   const netNameById = new Map();
-  for (const n of db.prepare("SELECT network_id, name FROM network_inventory").all()) {
+  for (const n of db.prepare("SELECT network_id, name FROM network_inventory WHERE controller_id = ?").all(controllerId)) {
     if (n.network_id) netNameById.set(n.network_id, n.name || null);
   }
   const assocByKey = new Map();
   for (const ca of db
-    .prepare("SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id FROM client_association")
-    .all()) {
+    .prepare("SELECT site_id, LOWER(mac) AS mac, hostname, vlan_id, network_id FROM client_association WHERE controller_id = ?")
+    .all(controllerId)) {
     if (ca.mac) {
       assocByKey.set(`${ca.site_id}|${ca.mac}`, {
         hostname: ca.hostname || null,
@@ -534,12 +545,13 @@ export function processFlowsIntoDomainVisibility(
       `SELECT normalized_domain, evidence_source, observed_at_utc, client_id, client_mac,
               src_ip, dns_answers_json, dns_ttl_sec
        FROM domain_observations
-       WHERE evidence_type = 'DNS_OBSERVED'
+       WHERE controller_id = ?
+         AND evidence_type = 'DNS_OBSERVED'
          AND dns_answers_json IS NOT NULL
          AND observed_at_utc >= ?
          AND observed_at_utc <= ?`
     )
-    .all(dnsWindowFrom, dnsWindowTo);
+    .all(controllerId, dnsWindowFrom, dnsWindowTo);
 
   const dnsByAnswerIp = new Map();
   for (const d of dnsObsRows) {
@@ -579,11 +591,12 @@ export function processFlowsIntoDomainVisibility(
       `SELECT normalized_domain, evidence_type, evidence_source, observed_at_utc,
               client_id, src_ip, dst_ip, dst_port
        FROM domain_observations
-       WHERE evidence_type IN ('HTTP_HOST_OBSERVED', 'TLS_SNI_OBSERVED')
+       WHERE controller_id = ?
+         AND evidence_type IN ('HTTP_HOST_OBSERVED', 'TLS_SNI_OBSERVED')
          AND observed_at_utc >= ?
          AND observed_at_utc <= ?`
     )
-    .all(dnsWindowFrom, dnsWindowTo);
+    .all(controllerId, dnsWindowFrom, dnsWindowTo);
 
   const pktObsByTuple = new Map();
   for (const p of pktStrongObs) {
@@ -614,28 +627,28 @@ export function processFlowsIntoDomainVisibility(
       });
     }
   }
-  const { upserted: ipHistoryUpserted } = upsertClientIpHistoryBatch(db, ipHistEntries);
+  const { upserted: ipHistoryUpserted } = upsertClientIpHistoryBatch(db, ipHistEntries, { controllerId });
 
   const insertObsStmt = db.prepare(`
     INSERT INTO domain_observations
-      (observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
+      (controller_id, observation_id, normalized_domain, raw_domain, evidence_type, evidence_source,
        observed_at_utc, client_id, client_mac, src_ip, dst_ip, dst_port, protocol,
        site_id, vlan_id, network_name, dns_qtype, dns_rcode, dns_answers_json,
        dns_ttl_sec, tls_version, flow_id, confidence, is_ambiguous, ambiguity_domains_json,
        rx_bytes, tx_bytes, decoder_version, created_at_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(observation_id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(controller_id, observation_id) DO UPDATE SET
       rx_bytes = MAX(domain_observations.rx_bytes, excluded.rx_bytes),
       tx_bytes = MAX(domain_observations.tx_bytes, excluded.tx_bytes)
   `);
 
   const upsertUnknownStmt = db.prepare(`
     INSERT INTO unknown_flow_classifications
-      (flow_id, observed_at_utc, site_id, client_id, client_mac, client_ip, client_name,
+      (controller_id, flow_id, observed_at_utc, site_id, client_id, client_mac, client_ip, client_name,
        vlan_id, network_name, reason_code, dst_ip, dst_port, protocol, app_id, app_name,
        normalized_domain, evidence_type, confidence, rx_bytes, tx_bytes, updated_at_utc)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(flow_id) DO UPDATE SET
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(controller_id, flow_id) DO UPDATE SET
       reason_code = excluded.reason_code,
       normalized_domain = excluded.normalized_domain,
       evidence_type = excluded.evidence_type,
@@ -646,19 +659,20 @@ export function processFlowsIntoDomainVisibility(
   `);
 
   const deleteResolvedUnknownStmt = db.prepare(
-    "DELETE FROM unknown_flow_classifications WHERE flow_id = ?"
+    "DELETE FROM unknown_flow_classifications WHERE controller_id = ? AND flow_id = ?"
   );
 
   let observationsInserted = 0;
   let unknownClassified = 0;
 
   for (const f of flows) {
+    const ctrlId = f.controller_id || controllerId;
     const siteId = f.site_id || "default";
     const flowMs = Date.parse(f.observed_at_utc);
     const mac = f.client_mac ? String(f.client_mac).toLowerCase() : null;
     const assoc = mac ? assocByKey.get(`${siteId}|${mac}`) : null;
     const resolvedClient = !mac
-      ? resolveClientByIpAtTime(db, { ip: f.client_ip, siteId, observedAtIso: f.observed_at_utc })
+      ? resolveClientByIpAtTime(db, { ip: f.client_ip, siteId, controllerId: ctrlId, observedAtIso: f.observed_at_utc })
       : null;
 
     const effectiveClientId = mac || (resolvedClient && !resolvedClient.ambiguous ? resolvedClient.clientId : null);
@@ -700,6 +714,7 @@ export function processFlowsIntoDomainVisibility(
         obsDomain,
       ]);
       const r = insertObsStmt.run(
+        ctrlId,
         obsId,
         obsDomain,
         f.dst_domain || obsDomain,
@@ -736,6 +751,7 @@ export function processFlowsIntoDomainVisibility(
 
     if (isFlowClassifiedUnknown(f) && classification.reasonCode) {
       upsertUnknownStmt.run(
+        ctrlId,
         f.flow_id,
         f.observed_at_utc,
         siteId,
@@ -760,7 +776,7 @@ export function processFlowsIntoDomainVisibility(
       );
       unknownClassified += 1;
     } else {
-      deleteResolvedUnknownStmt.run(f.flow_id);
+      deleteResolvedUnknownStmt.run(ctrlId, f.flow_id);
     }
   }
 
@@ -770,10 +786,10 @@ export function processFlowsIntoDomainVisibility(
 /**
  * Rebuild domain_aggregates deterministically from domain_observations and custom rules.
  */
-export function rebuildDomainAggregates(db, { updatedAtIso = new Date().toISOString() } = {}) {
+export function rebuildDomainAggregates(db, { controllerId = "ctrl-primary", updatedAtIso = new Date().toISOString() } = {}) {
   const customRules = db
-    .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-    .all();
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1")
+    .all(controllerId);
 
   const rows = db
     .prepare(
@@ -796,22 +812,24 @@ export function rebuildDomainAggregates(db, { updatedAtIso = new Date().toISOStr
          GROUP_CONCAT(DISTINCT do.evidence_type) AS evidence_types_csv,
          GROUP_CONCAT(DISTINCT do.confidence) AS confidences_csv
        FROM domain_observations do
-       LEFT JOIN traffic_flows tf ON tf.flow_id = do.flow_id
-       WHERE do.normalized_domain != 'ambiguous'
+       LEFT JOIN traffic_flows tf
+         ON tf.controller_id = do.controller_id AND tf.flow_id = do.flow_id
+       WHERE do.controller_id = ?
+         AND do.normalized_domain != 'ambiguous'
        GROUP BY do.normalized_domain, do.site_id`
     )
-    .all();
+    .all(controllerId);
 
   db.exec("BEGIN IMMEDIATE;");
   try {
-    db.exec("DELETE FROM domain_aggregates;");
+    db.prepare("DELETE FROM domain_aggregates WHERE controller_id = ?").run(controllerId);
     const insStmt = db.prepare(`
       INSERT INTO domain_aggregates
-        (domain, site_id, first_seen_utc, last_seen_utc, observation_count, confirmed_flow_count,
+        (controller_id, domain, site_id, first_seen_utc, last_seen_utc, observation_count, confirmed_flow_count,
          dns_only_count, distinct_client_count, correlated_rx_bytes, correlated_tx_bytes,
          app_id, app_name, category_id, category_name, strongest_evidence, confidence,
          is_ambiguous, rule_id, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const confRank = { HIGH: 3, MEDIUM: 2, LOW: 1, UNKNOWN: 0 };
@@ -846,6 +864,7 @@ export function rebuildDomainAggregates(db, { updatedAtIso = new Date().toISOStr
       const catName = matchedRule ? matchedRule.category_name : r.flow_cat_name ?? null;
 
       insStmt.run(
+        controllerId,
         r.domain,
         r.site_id,
         r.first_seen_utc,
@@ -875,27 +894,30 @@ export function rebuildDomainAggregates(db, { updatedAtIso = new Date().toISOStr
   return { aggregates: rows.length };
 }
 
-export function backfillDomainVisibilityBatch(db, { maxFlows = 5000, updatedAtIso = new Date().toISOString() } = {}) {
-  // Seed client_ip_history from client_association first if needed (skipped empty IPs)
-  const pcapRes = extractPcapDomainObservations(db, { nowIso: updatedAtIso });
+export function backfillDomainVisibilityBatch(
+  db,
+  { maxFlows = 5000, controllerId = "ctrl-primary", updatedAtIso = new Date().toISOString() } = {}
+) {
+  const pcapRes = extractPcapDomainObservations(db, { controllerId, nowIso: updatedAtIso });
 
   const missingFlows = db
     .prepare(
       `SELECT tf.*
        FROM traffic_flows tf
-       LEFT JOIN unknown_flow_classifications u ON u.flow_id = tf.flow_id
-       LEFT JOIN domain_observations do ON do.flow_id = tf.flow_id
-       WHERE u.flow_id IS NULL AND do.flow_id IS NULL
+       LEFT JOIN unknown_flow_classifications u ON u.controller_id = tf.controller_id AND u.flow_id = tf.flow_id
+       LEFT JOIN domain_observations do ON do.controller_id = tf.controller_id AND do.flow_id = tf.flow_id
+       WHERE tf.controller_id = ?
+         AND u.flow_id IS NULL AND do.flow_id IS NULL
        ORDER BY tf.observed_at_utc DESC
        LIMIT ?`
     )
-    .all(maxFlows);
+    .all(controllerId, maxFlows);
 
   let flowStats = { observationsInserted: 0, unknownClassified: 0, ipHistoryUpserted: 0 };
   if (missingFlows.length > 0) {
     db.exec("BEGIN IMMEDIATE;");
     try {
-      flowStats = processFlowsIntoDomainVisibility(db, missingFlows, { updatedAtIso });
+      flowStats = processFlowsIntoDomainVisibility(db, missingFlows, { controllerId, updatedAtIso });
       db.exec("COMMIT;");
     } catch (err) {
       db.exec("ROLLBACK;");
@@ -903,7 +925,7 @@ export function backfillDomainVisibilityBatch(db, { maxFlows = 5000, updatedAtIs
     }
   }
 
-  const aggStats = rebuildDomainAggregates(db, { updatedAtIso });
+  const aggStats = rebuildDomainAggregates(db, { controllerId, updatedAtIso });
   return {
     pcapObservations: pcapRes.inserted,
     processedFlows: missingFlows.length,
@@ -915,6 +937,7 @@ export function backfillDomainVisibilityBatch(db, { maxFlows = 5000, updatedAtIs
 export function pruneDomainVisibility(
   db,
   {
+    controllerId = null,
     observationRetentionDays = 30,
     ipHistoryRetentionDays = 90,
     nowMs = Date.now(),
@@ -922,25 +945,39 @@ export function pruneDomainVisibility(
 ) {
   const obsCutoff = new Date(nowMs - observationRetentionDays * 86400_000).toISOString();
   const ipCutoff = new Date(nowMs - ipHistoryRetentionDays * 86400_000).toISOString();
+  const ctrlClause = controllerId ? "controller_id = ? AND " : "";
+  const obsArgs = controllerId ? [controllerId, obsCutoff] : [obsCutoff];
+  const ipArgs = controllerId ? [controllerId, ipCutoff] : [ipCutoff];
 
   const obsDeleted = db
-    .prepare("DELETE FROM domain_observations WHERE observed_at_utc < ?")
-    .run(obsCutoff).changes;
+    .prepare(`DELETE FROM domain_observations WHERE ${ctrlClause}observed_at_utc < ?`)
+    .run(...obsArgs).changes;
   const ipDeleted = db
-    .prepare("DELETE FROM client_ip_history WHERE last_seen_utc < ?")
-    .run(ipCutoff).changes;
+    .prepare(`DELETE FROM client_ip_history WHERE ${ctrlClause}last_seen_utc < ?`)
+    .run(...ipArgs).changes;
   const runsDeleted = db
-    .prepare("DELETE FROM dns_ingestion_runs WHERE started_at_utc < ?")
-    .run(obsCutoff).changes;
+    .prepare(`DELETE FROM dns_ingestion_runs WHERE ${ctrlClause}started_at_utc < ?`)
+    .run(...obsArgs).changes;
   const orphanUnknown = db
     .prepare(
       `DELETE FROM unknown_flow_classifications
-       WHERE NOT EXISTS (SELECT 1 FROM traffic_flows tf WHERE tf.flow_id = unknown_flow_classifications.flow_id)`
+       WHERE ${controllerId ? "controller_id = ? AND " : ""}NOT EXISTS (
+         SELECT 1 FROM traffic_flows tf
+         WHERE tf.controller_id = unknown_flow_classifications.controller_id
+           AND tf.flow_id = unknown_flow_classifications.flow_id
+       )`
     )
-    .run().changes;
+    .run(...(controllerId ? [controllerId] : [])).changes;
 
   if (obsDeleted > 0) {
-    rebuildDomainAggregates(db);
+    if (controllerId) {
+      rebuildDomainAggregates(db, { controllerId });
+    } else {
+      const ctrls = db.prepare("SELECT DISTINCT controller_id FROM domain_observations UNION SELECT DISTINCT controller_id FROM domain_aggregates").all();
+      for (const r of ctrls) {
+        rebuildDomainAggregates(db, { controllerId: r.controller_id });
+      }
+    }
   }
   return { obsDeleted, ipDeleted, runsDeleted, orphanUnknown };
 }

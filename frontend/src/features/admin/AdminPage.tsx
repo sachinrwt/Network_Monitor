@@ -1,14 +1,17 @@
+import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Database, ShieldCheck } from "lucide-react";
+import { Database, Server, ShieldCheck } from "lucide-react";
 import { PageHeader } from "@/components/layout/AppShell";
+import { PageTabs } from "@/components/layout/PageTabs";
 import { ErrorState, StatusBadge } from "@/components/status/StatusBadges";
 import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
 import { formatBytes, formatTimestamp } from "@/lib/formatters";
+import { ADMIN_SECTION_TABS } from "@/lib/navigation";
 import { ROLE_LABELS, ROLE_PERMISSIONS, type Role } from "@/lib/permissions";
 
 export function AdminPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDevices } = useGlobalFilters();
 
   const query = useQuery({
     queryKey: ["admin-overview"],
@@ -32,9 +35,18 @@ export function AdminPage() {
 
   return (
     <div className="space-y-5">
+      <PageTabs tabs={ADMIN_SECTION_TABS} />
       <PageHeader
         title="Administration & Governance"
         description="Collector cadences, storage & retention quotas, RBAC permission boundaries, and packet capture audit events."
+        actions={
+          <Link
+            to="/admin/devices"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#D0D5DD] bg-white px-3 py-1.5 text-xs font-medium text-[#172B4D] hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Server className="h-3.5 w-3.5 text-[#155EEF]" /> Manage Controllers ({managedDevices.length})
+          </Link>
+        }
       />
 
       {/* Retention & Storage KPIs */}

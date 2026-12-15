@@ -25,18 +25,20 @@ const HISTORY_RANGES: Array<{ value: HistoryRange; label: string }> = [
 ];
 
 export function HistoricalAnalyticsPage() {
-  const { siteId, useUtc, darkMode } = useGlobalFilters();
+  const { siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [gatewayId, setGatewayId] = useState<string>("");
 
   const devicesQuery = useQuery({
-    queryKey: ["history-devices-list", range, siteId],
+    queryKey: ["history-devices-list", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getDeviceHistory(range, siteId),
+    enabled: Boolean(managedDeviceId),
   });
 
   const historyQuery = useQuery({
-    queryKey: ["history-overview", range, siteId, gatewayId],
+    queryKey: ["history-overview", managedDeviceId, range, siteId, gatewayId],
     queryFn: () => apiClient.getHistoryOverview(range, siteId, gatewayId || undefined),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

@@ -11,10 +11,11 @@ import { VLAN_SECTION_TABS } from "@/lib/navigation";
 import type { NetworkVlan } from "@/types/network";
 
 export function VlansPage() {
-  const { siteId } = useGlobalFilters();
+  const { siteId, managedDeviceId } = useGlobalFilters();
   const query = useQuery({
-    queryKey: ["vlans", siteId],
+    queryKey: ["vlans", managedDeviceId, siteId],
     queryFn: () => apiClient.getVlans(siteId),
+    enabled: Boolean(managedDeviceId),
   });
 
   const columns: ColumnDef<NetworkVlan, unknown>[] = [

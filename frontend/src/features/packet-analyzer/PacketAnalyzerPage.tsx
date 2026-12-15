@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
@@ -24,10 +24,11 @@ import type { CaptureSessionRow, PacketSummary } from "@/types/packet";
 const PAGE_SIZE = 50;
 
 export function PacketAnalyzerPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const { can } = useAuth();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
+  const prevControllerRef = useRef(managedDeviceId);
 
   const canManageCapture = can("manage_capture_policy");
   const canViewHeaders = can("view_packet_headers");
@@ -65,13 +66,15 @@ export function PacketAnalyzerPage() {
   const [page, setPage] = useState(0);
 
   const capsQuery = useQuery({
-    queryKey: ["packet-capabilities"],
+    queryKey: ["packet-capabilities", managedDeviceId],
     queryFn: () => apiClient.getPacketCapabilities(),
+    enabled: Boolean(managedDeviceId),
   });
 
   const sessionsQuery = useQuery({
-    queryKey: ["packet-sessions", siteId],
+    queryKey: ["packet-sessions", managedDeviceId, siteId],
     queryFn: () => apiClient.getPacketSessions(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: (query) => {
       const rows = query.state.data?.data ?? [];
       return rows.some((r) => r.status === "running" || r.status === "stopping") ? 2_000 : 15_000;
@@ -81,8 +84,17 @@ export function PacketAnalyzerPage() {
   const sessions = sessionsQuery.data?.data ?? [];
 
   useEffect(() => {
+    if (prevControllerRef.current !== managedDeviceId) {
+      prevControllerRef.current = managedDeviceId;
+      setSelectedSessionId("");
+      setSelectedPacket(null);
+      setExpandedLayers({});
+    }
+  }, [managedDeviceId]);
+
+  useEffect(() => {
     const paramId = searchParams.get("sessionId");
-    if (paramId && paramId !== selectedSessionId) {
+    if (paramId && paramId !== selectedSessionId && sessions.some((s) => s.session_id === paramId)) {
       setSelectedSessionId(paramId);
     } else if (!selectedSessionId && sessions.length > 0) {
       setSelectedSessionId(sessions[0].session_id);
@@ -96,6 +108,7 @@ export function PacketAnalyzerPage() {
   const packetsQuery = useQuery({
     queryKey: [
       "session-packets",
+      managedDeviceId,
       selectedSessionId,
       appliedSearch,
       pktProto,
@@ -118,14 +131,14 @@ export function PacketAnalyzerPage() {
         limit: PAGE_SIZE,
         offset: page * PAGE_SIZE,
       }),
-    enabled: Boolean(selectedSessionId) && canViewHeaders,
+    enabled: Boolean(managedDeviceId) && Boolean(selectedSessionId) && canViewHeaders,
   });
 
   const detailQuery = useQuery({
-    queryKey: ["packet-detail", selectedSessionId, selectedPacket?.id, canViewPayload],
+    queryKey: ["packet-detail", managedDeviceId, selectedSessionId, selectedPacket?.id, canViewPayload],
     queryFn: () =>
       apiClient.getSessionPacketDetail(selectedSessionId, selectedPacket!.id, canViewPayload),
-    enabled: Boolean(selectedSessionId && selectedPacket && canViewHeaders),
+    enabled: Boolean(managedDeviceId) && Boolean(selectedSessionId && selectedPacket && canViewHeaders),
   });
 
   const createAndStartMut = useMutation({

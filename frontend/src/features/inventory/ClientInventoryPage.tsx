@@ -5,17 +5,20 @@ import { PageHeader } from "@/components/layout/AppShell";
 import { PageTabs } from "@/components/layout/PageTabs";
 import { DataQualityBanner, StatusBadge } from "@/components/status/StatusBadges";
 import { DataTable } from "@/components/tables/DataTable";
+import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
 import { CLIENT_SECTION_TABS } from "@/lib/navigation";
 import type { InventoryClientRow } from "@/types/network";
 
 export function ClientInventoryPage() {
+  const { managedDeviceId } = useGlobalFilters();
   const [searchParams, setSearchParams] = useSearchParams();
   const vlanFilter = searchParams.get("vlan") || "";
 
   const query = useQuery({
-    queryKey: ["inventory-clients", vlanFilter],
+    queryKey: ["inventory-clients", managedDeviceId, vlanFilter],
     queryFn: () => apiClient.getInventoryClients({ vlan: vlanFilter || undefined }),
+    enabled: Boolean(managedDeviceId),
   });
 
   const rows = query.data?.data ?? [];

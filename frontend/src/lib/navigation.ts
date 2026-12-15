@@ -18,6 +18,7 @@ import {
   Radio,
   Router,
   ScrollText,
+  Server,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -310,6 +311,15 @@ export const NAV_GROUPS: NavGroup[] = [
         matchPatterns: ["/admin"],
       },
       {
+        id: "managed-devices",
+        label: "Device Management",
+        to: "/admin/devices",
+        groupId: "administration",
+        icon: Server,
+        permission: "manage_devices",
+        matchPatterns: ["/admin/devices"],
+      },
+      {
         id: "diagnostics",
         label: "Diagnostics",
         to: "/diagnostics",
@@ -351,6 +361,11 @@ export const DIAGNOSTICS_SECTION_TABS: PageTabItem[] = [
   { label: "Traffic Diagnostics", to: "/diagnostics/traffic", permission: "view_network" },
   { label: "Inventory Diagnostics", to: "/diagnostics/inventory", permission: "view_network" },
   { label: "Performance", to: "/diagnostics/performance", permission: "view_overview" },
+];
+
+export const ADMIN_SECTION_TABS: PageTabItem[] = [
+  { label: "Governance & Storage", to: "/admin", permission: "manage_users" },
+  { label: "Device Management", to: "/admin/devices", permission: "manage_devices" },
 ];
 
 export function normalizePathname(rawPath: string): string {

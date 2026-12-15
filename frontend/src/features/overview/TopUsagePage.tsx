@@ -49,7 +49,7 @@ function getMetricBytes(rx: number | null | undefined, tx: number | null | undef
 }
 
 export function TopUsagePage() {
-  const { siteId, useUtc, darkMode } = useGlobalFilters();
+  const { siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const { user, can } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -93,6 +93,7 @@ export function TopUsagePage() {
   const query = useQuery({
     queryKey: [
       "overview-top-usage",
+      managedDeviceId,
       rangeParam,
       fromParam,
       toParam,
@@ -122,6 +123,7 @@ export function TopUsagePage() {
   const userDetailQuery = useQuery({
     queryKey: [
       "overview-top-usage-user-detail",
+      managedDeviceId,
       clientParam,
       rangeParam,
       fromParam,

@@ -1,8 +1,9 @@
 import React, { Suspense } from "react";
-import { Link, Route, Routes } from "react-router-dom";
+import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { AppShell } from "@/components/layout/AppShell";
 import { PermissionDeniedState } from "@/components/status/StatusBadges";
 import { useAuth } from "@/lib/auth";
+import { normalizePathname } from "@/lib/navigation";
 import type { Permission } from "@/lib/permissions";
 
 function lazyNamed<T extends Record<string, React.ComponentType<any>>>(
@@ -16,6 +17,8 @@ const AlertsPage = lazyNamed(() => import("@/features/alerts/AlertsPage"), "Aler
 const SecurityPosturePage = lazyNamed(() => import("@/features/alerts/SecurityPosturePage"), "SecurityPosturePage");
 const SystemLogPage = lazyNamed(() => import("@/features/alerts/SystemLogPage"), "SystemLogPage");
 const AdminPage = lazyNamed(() => import("@/features/admin/AdminPage"), "AdminPage");
+const DeviceManagementPage = lazyNamed(() => import("@/features/admin/DeviceManagementPage"), "DeviceManagementPage");
+const PublicDisplayPage = lazyNamed(() => import("@/features/display/PublicDisplayPage"), "PublicDisplayPage");
 const SectionPlaceholderPage = lazyNamed(() => import("@/features/common/SectionPlaceholderPage"), "SectionPlaceholderPage");
 const ConversationsPage = lazyNamed(() => import("@/features/conversations/ConversationsPage"), "ConversationsPage");
 const DeviceHistoryPage = lazyNamed(() => import("@/features/devices/DeviceHistoryPage"), "DeviceHistoryPage");
@@ -134,6 +137,21 @@ function RouteGuard({
 }
 
 export function AppRoutes() {
+  const location = useLocation();
+  if (normalizePathname(location.pathname) === "/display") {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex min-h-[100dvh] w-full items-center justify-center bg-[#0B1220] text-sm text-slate-300">
+            Loading display…
+          </div>
+        }
+      >
+        <PublicDisplayPage />
+      </Suspense>
+    );
+  }
+
   return (
     <AppShell>
       <Suspense fallback={<RouteSkeleton />}>
@@ -431,6 +449,14 @@ export function AppRoutes() {
           element={
             <RouteGuard permission="manage_users">
               <AdminPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="/admin/devices"
+          element={
+            <RouteGuard permission="manage_devices">
+              <DeviceManagementPage />
             </RouteGuard>
           }
         />

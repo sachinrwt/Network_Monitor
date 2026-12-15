@@ -7,6 +7,7 @@ import {
 
 export class InventorySyncManager {
   constructor({
+    controllerId = "ctrl-primary",
     getLocalClient,
     store,
     intervalSec = 300,
@@ -14,6 +15,7 @@ export class InventorySyncManager {
     baseDelayMs = 400,
     now = () => new Date(),
   }) {
+    this.controllerId = controllerId;
     this.getLocalClient = getLocalClient;
     this.store = store;
     this.intervalSec = intervalSec;
@@ -66,7 +68,7 @@ export class InventorySyncManager {
 
     const { client, siteId } = clientInfo;
     const startedAt = this.now().toISOString();
-    const runId = this.store.startInventorySyncRun(startedAt);
+    const runId = this.store.startInventorySyncRun(startedAt, this.controllerId);
     const errors = [];
     let devicesUpserted = 0;
     let portsUpserted = 0;
@@ -91,10 +93,10 @@ export class InventorySyncManager {
           sysinfo = [];
         }
         const norm = normalizeLocalDevices(rawDevices, siteId, observedAt, sysinfo);
-        devicesUpserted = this.store.upsertInventoryDevices(norm.devices, observedAt);
-        this.store.upsertDeviceUplinks(norm.uplinks);
-        portsUpserted = this.store.upsertSwitchPorts(norm.ports);
-        this.store.upsertLldpNeighbors(norm.lldpNeighbors);
+        devicesUpserted = this.store.upsertInventoryDevices(norm.devices, observedAt, this.controllerId);
+        this.store.upsertDeviceUplinks(norm.uplinks, this.controllerId);
+        portsUpserted = this.store.upsertSwitchPorts(norm.ports, this.controllerId);
+        this.store.upsertLldpNeighbors(norm.lldpNeighbors, this.controllerId);
       } catch (err) {
         errors.push(`devices: ${err.message}`);
       }
@@ -106,7 +108,7 @@ export class InventorySyncManager {
           baseDelayMs: this.baseDelayMs,
         });
         const normNets = normalizeLocalNetworks(netRes.value, siteId, observedAt);
-        networksUpserted = this.store.upsertInventoryNetworks(normNets, observedAt);
+        networksUpserted = this.store.upsertInventoryNetworks(normNets, observedAt, this.controllerId);
       } catch (err) {
         errors.push(`networks: ${err.message}`);
       }
@@ -124,7 +126,7 @@ export class InventorySyncManager {
           allUsers = [];
         }
         const normClients = normalizeLocalClients(staRes.value, allUsers, siteId, observedAt);
-        clientsUpserted = this.store.upsertClientAssociations(normClients, observedAt);
+        clientsUpserted = this.store.upsertClientAssociations(normClients, observedAt, this.controllerId);
       } catch (err) {
         errors.push(`clients: ${err.message}`);
       }

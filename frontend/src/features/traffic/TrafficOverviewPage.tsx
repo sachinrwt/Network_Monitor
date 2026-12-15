@@ -18,12 +18,13 @@ import type { HistoryRange } from "@/types/network";
 const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 
 export function TrafficOverviewPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("1h");
 
   const query = useQuery({
-    queryKey: ["traffic-overview", range, siteId],
+    queryKey: ["traffic-overview", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getTrafficOverview(range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 

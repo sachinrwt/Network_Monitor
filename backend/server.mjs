@@ -11,6 +11,7 @@ import { DnsResolverIngestor } from "./dns_ingestor.mjs";
 import { loadRootEnv, parseVerifyTls } from "./env.mjs";
 import { FlowSyncManager } from "./flow_sync.mjs";
 import { InventorySyncManager } from "./inventory_sync.mjs";
+import { MultiDeviceOrchestrator } from "./multi_device_orchestrator.mjs";
 import { OverviewTopUsageService } from "./overview_top_usage.mjs";
 import { PacketCaptureManager } from "./packet_capture.mjs";
 import {
@@ -18,7 +19,13 @@ import {
   normalizeFirewallPolicy,
   PHASE8_SECURITY_CAPABILITIES,
 } from "./security.mjs";
+import {
+  buildPublicSecurityHeaders,
+  PublicDisplayService,
+  readDisplayExposureConfig,
+} from "./public_display.mjs";
 import { PerformanceTracker, RequestTiming } from "./server_timing.mjs";
+import { ConnectionTestRateLimiter } from "./ssrf_policy.mjs";
 import { PHASE4_API_CAPABILITIES } from "./traffic.mjs";
 import { UniFiLocalClient } from "./unifi_local.mjs";
 import {
@@ -41,6 +48,7 @@ function buildMeta(source, observedAt, extra = {}) {
     from: extra.from ?? now,
     to: extra.to ?? now,
     interval: extra.interval ?? undefined,
+    controller_id: extra.controller_id ?? undefined,
     source,
     observed_at: observedAt,
     ingested_at: now,
@@ -133,18 +141,178 @@ const BACKEND_ROLE_PERMS = {
   network_operator: new Set(["view_overview", "view_network", "view_dns_metadata"]),
   investigator: new Set(["view_overview", "view_network", "view_dns_metadata", "view_packet_headers", "export_pcap"]),
   security_analyst: new Set(["view_overview", "view_network", "view_endpoint", "view_dns_metadata", "view_packet_headers", "manage_alerts"]),
-  administrator: new Set(["view_overview", "view_network", "view_endpoint", "view_dns_metadata", "manage_capture_policy", "manage_users", "view_audit"]),
+  administrator: new Set(["view_overview", "view_network", "view_endpoint", "view_dns_metadata", "manage_capture_policy", "manage_users", "manage_devices", "view_audit"]),
   auditor: new Set(["view_overview", "view_audit"]),
 };
+
+function sendPublicJson(res, statusCode, payload, config, { maxAgeSec = 0, extraHeaders = {} } = {}) {
+  const timing = res.__timing;
+  const serT0 = performance.now();
+  const jsonText = JSON.stringify(payload);
+  const jsonBuf = Buffer.from(jsonText, "utf8");
+  const etag = computeEtag(jsonBuf);
+  const gzipBuf =
+    res.__acceptsGzip && jsonBuf.length >= 1024 ? zlib.gzipSync(jsonBuf, { level: 6 }) : null;
+  if (timing) timing.addSerialize(performance.now() - serT0);
+
+  const cacheControl =
+    statusCode >= 200 && statusCode < 300 && maxAgeSec > 0
+      ? `public, max-age=${maxAgeSec}`
+      : "no-store";
+
+  const headers = {
+    "Content-Type": "application/json",
+    "Cache-Control": cacheControl,
+    ETag: etag,
+    Vary: "Accept-Encoding",
+    ...buildPublicSecurityHeaders(config),
+    ...extraHeaders,
+  };
+  if (timing) {
+    headers["Server-Timing"] = timing.toHeaderValue();
+  }
+  if (
+    res.__req?.method === "GET" &&
+    statusCode >= 200 &&
+    statusCode < 300 &&
+    res.__req.headers?.["if-none-match"] === etag
+  ) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  if (gzipBuf) headers["Content-Encoding"] = "gzip";
+  res.writeHead(statusCode, headers);
+  res.end(gzipBuf || jsonBuf);
+}
+
+export const PUBLIC_ROUTE_ALLOWLIST = new Set([
+  "/api/public/display/config",
+  "/api/public/display/access-points",
+  "/api/public/display/summary",
+  "/display",
+]);
+
+export const REGISTERED_PROTECTED_ROUTES = [
+  ["GET", "/api/v1/health"],
+  ["GET", "/api/v1/diagnostics/performance"],
+  ["GET", "/api/v1/users/me/preferences/selected-device"],
+  ["PUT", "/api/v1/users/me/preferences/selected-device"],
+  ["GET", "/api/v1/devices/managed"],
+  ["POST", "/api/v1/devices/managed"],
+  ["POST", "/api/v1/devices/managed/test"],
+  ["GET", "/api/v1/devices/managed/ctrl-primary"],
+  ["PATCH", "/api/v1/devices/managed/ctrl-primary"],
+  ["DELETE", "/api/v1/devices/managed/ctrl-primary"],
+  ["PUT", "/api/v1/devices/managed/ctrl-primary/credentials"],
+  ["POST", "/api/v1/devices/managed/ctrl-primary/test"],
+  ["POST", "/api/v1/devices/managed/ctrl-primary/sync"],
+  ["GET", "/api/v1/devices/managed/ctrl-primary/audit"],
+  ["GET", "/api/v1/admin/overview"],
+  ["GET", "/api/v1/diagnostics/collector"],
+  ["GET", "/api/v1/diagnostics/collection-history"],
+  ["GET", "/api/v1/history/wan"],
+  ["GET", "/api/v1/history/devices"],
+  ["GET", "/api/v1/history/clients"],
+  ["GET", "/api/v1/history/device-status"],
+  ["GET", "/api/v1/history/overview"],
+  ["GET", "/api/v1/analytics/traffic"],
+  ["GET", "/api/v1/analytics/top-devices"],
+  ["GET", "/api/v1/metrics/timeseries"],
+  ["GET", "/api/v1/traffic/overview"],
+  ["GET", "/api/v1/traffic/top-talkers"],
+  ["GET", "/api/v1/traffic/applications"],
+  ["GET", "/api/v1/traffic/custom-apps"],
+  ["POST", "/api/v1/traffic/custom-apps"],
+  ["DELETE", "/api/v1/traffic/custom-apps/rule-1"],
+  ["POST", "/api/v1/websites/rules"],
+  ["GET", "/api/v1/websites/summary"],
+  ["GET", "/api/v1/websites"],
+  ["GET", "/api/v1/websites/example.com/clients"],
+  ["GET", "/api/v1/websites/example.com"],
+  ["GET", "/api/v1/clients/00:00:00:00:00:01/websites"],
+  ["GET", "/api/v1/traffic/unknown/summary"],
+  ["GET", "/api/v1/traffic/unknown"],
+  ["GET", "/api/v1/diagnostics/domain-visibility"],
+  ["GET", "/api/v1/traffic/clients/first"],
+  ["GET", "/api/v1/overview/top-usage"],
+  ["GET", "/api/v1/overview/top-usage/users/00:00:00:00:00:01"],
+  ["GET", "/api/v1/dashboard/top-applications"],
+  ["GET", "/api/v1/dashboard/top-clients"],
+  ["GET", "/api/v1/investigation/traffic"],
+  ["GET", "/api/v1/packets/capabilities"],
+  ["GET", "/api/v1/packets/interfaces"],
+  ["GET", "/api/v1/packets/audit"],
+  ["POST", "/api/v1/packets/import"],
+  ["GET", "/api/v1/packets/sessions"],
+  ["POST", "/api/v1/packets/sessions"],
+  ["GET", "/api/v1/packets/sessions/cap-1"],
+  ["DELETE", "/api/v1/packets/sessions/cap-1"],
+  ["POST", "/api/v1/packets/sessions/cap-1/start"],
+  ["POST", "/api/v1/packets/sessions/cap-1/stop"],
+  ["GET", "/api/v1/packets/sessions/cap-1/stats"],
+  ["GET", "/api/v1/packets/sessions/cap-1/packets"],
+  ["GET", "/api/v1/packets/sessions/cap-1/packets/1"],
+  ["GET", "/api/v1/packets/sessions/cap-1/download"],
+  ["POST", "/api/v1/security/sync"],
+  ["GET", "/api/v1/security/posture"],
+  ["GET", "/api/v1/traffic/protocols"],
+  ["GET", "/api/v1/investigation/dns-tls"],
+  ["GET", "/api/v1/conversations"],
+  ["GET", "/api/v1/reports/generate"],
+  ["GET", "/api/v1/traffic/flows"],
+  ["POST", "/api/v1/flows/sync"],
+  ["GET", "/api/v1/diagnostics/flows"],
+  ["GET", "/api/v1/security/system-log"],
+  ["GET", "/api/v1/alerts/rules"],
+  ["PUT", "/api/v1/alerts/rules"],
+  ["GET", "/api/v1/alerts"],
+  ["POST", "/api/v1/alerts"],
+  ["GET", "/api/v1/diagnostics/traffic"],
+  ["GET", "/api/v1/diagnostics/inventory/capabilities"],
+  ["GET", "/api/v1/diagnostics/inventory"],
+  ["POST", "/api/v1/inventory/sync"],
+  ["GET", "/api/v1/inventory/summary"],
+  ["GET", "/api/v1/inventory/devices"],
+  ["GET", "/api/v1/inventory/devices/gw-1"],
+  ["GET", "/api/v1/inventory/networks"],
+  ["GET", "/api/v1/inventory/vlans"],
+  ["GET", "/api/v1/inventory/topology"],
+  ["GET", "/api/v1/inventory/clients"],
+  ["GET", "/api/v1/inventory/ports"],
+  ["GET", "/api/v1/inventory/changes"],
+  ["GET", "/api/v1/inventory/lifecycle/gw-1"],
+  ["GET", "/api/v1/networks/sites"],
+  ["GET", "/api/v1/diagnostics/validation"],
+  ["GET", "/api/v1/diagnostics/unifi"],
+  ["GET", "/api/v1/devices"],
+  ["GET", "/api/v1/clients"],
+  ["GET", "/api/v1/networks"],
+  ["GET", "/api/v1/overview"],
+];
 
 function getRequestRole(req) {
   const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
   const actor = String(req.headers["x-actor-name"] || rawRole || "operator").trim().slice(0, 64);
   if (!rawRole) {
-    // When called directly on localhost without RBAC header, allow read/manage checks explicitly if not viewer.
     return { role: null, actor, hasExplicitRole: false };
   }
   return { role: rawRole, actor, hasExplicitRole: true };
+}
+
+function requireAuthenticated(req) {
+  const ctx = getRequestRole(req);
+  if (!ctx.hasExplicitRole || !ctx.role) {
+    const err = new Error("Authentication required");
+    err.statusCode = 401;
+    throw err;
+  }
+  if (!BACKEND_ROLE_PERMS[ctx.role]) {
+    const err = new Error("Invalid authentication credentials");
+    err.statusCode = 401;
+    throw err;
+  }
+  return ctx;
 }
 
 function requirePermission(req, allowedPerms) {
@@ -294,9 +462,9 @@ function stripInternalDeviceFields(device) {
   return publicFields;
 }
 
-function resolveStoredSiteId(store, requestedSiteId) {
+function resolveStoredSiteId(store, requestedSiteId, controllerId = "ctrl-primary") {
   if (!requestedSiteId || requestedSiteId === "all") return "all";
-  const storedSites = store.queryStoredSites();
+  const storedSites = store.queryStoredSites(controllerId);
   if (storedSites.length === 0) return requestedSiteId;
   if (requestedSiteId === "default") {
     const def = storedSites.find(
@@ -310,7 +478,8 @@ function resolveStoredSiteId(store, requestedSiteId) {
 
 export function createRequestHandler({
   store,
-  collector,
+  collector = null,
+  orchestrator = null,
   inventorySync = null,
   flowSync = null,
   packetCapture = null,
@@ -318,10 +487,119 @@ export function createRequestHandler({
   overviewTopUsage = new OverviewTopUsageService(store),
   responseCache = new ResponseCache(),
   perfTracker = new PerformanceTracker({ enableLoopMonitor: false }),
+  connectionTestRateLimiter = new ConnectionTestRateLimiter(),
+  publicDisplay = null,
+  getDisplayConfig = () => readDisplayExposureConfig(process.env),
+  allowPrivateControllerTests = false,
   getClient = () => getClientFromEnv(),
   getLocalClient = () => getLocalClientFromEnv(),
 }) {
   const collectionStateBySite = new Map();
+  const displayService =
+    publicDisplay ||
+    new PublicDisplayService({
+      store,
+      overviewTopUsage,
+      responseCache,
+      getConfig: getDisplayConfig,
+    });
+
+  function getActiveCollector(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getCollector(controllerId);
+    }
+    return controllerId === "ctrl-primary" ? collector : null;
+  }
+
+  function getActiveInventorySync(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getInventorySync(controllerId);
+    }
+    return controllerId === "ctrl-primary" ? inventorySync : null;
+  }
+
+  function getActiveFlowSync(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getFlowSync(controllerId);
+    }
+    return controllerId === "ctrl-primary" ? flowSync : null;
+  }
+
+  function getActiveDnsIngestor(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getDnsIngestor(controllerId);
+    }
+    return controllerId === "ctrl-primary" ? dnsIngestor : null;
+  }
+
+  function getActiveClient(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getIntegrationClient(controllerId);
+    }
+    return getClient();
+  }
+
+  function getActiveLocalClient(controllerId) {
+    if (orchestrator) {
+      return orchestrator.getLocalClientInfo(controllerId);
+    }
+    return getLocalClient();
+  }
+
+  function resolveManagedDeviceContext(req, url) {
+    const requestedId = String(
+      url.searchParams.get("managedDeviceId") || req.headers["x-managed-device-id"] || ""
+    ).trim();
+    const { actor } = getRequestRole(req);
+
+    if (requestedId) {
+      const dev = store.registry.getDevice(requestedId);
+      if (!dev) {
+        const err = new Error(`Managed device '${requestedId}' not found`);
+        err.statusCode = 404;
+        throw err;
+      }
+      if (!dev.enabled) {
+        const err = new Error(`Managed device '${requestedId}' is disabled`);
+        err.statusCode = 409;
+        throw err;
+      }
+      return { controllerId: dev.id, device: dev };
+    }
+
+    const pref = store.registry.getSelectedDevicePreference(actor);
+    if (pref?.selected_controller_id) {
+      const prefDev = store.registry.getDevice(pref.selected_controller_id);
+      if (prefDev && prefDev.enabled) {
+        return { controllerId: prefDev.id, device: prefDev };
+      }
+    }
+
+    const defaultDev = store.registry.getDefaultEnabledDevice();
+    if (defaultDev) {
+      return { controllerId: defaultDev.id, device: defaultDev };
+    }
+
+    const anyRegistered = store.registry.listDevices({ includeDisabled: true });
+    if (anyRegistered.length > 0) {
+      const err = new Error(
+        "No enabled managed UniFi controller is configured. Enable a controller in Administration -> Device Management."
+      );
+      err.statusCode = 503;
+      throw err;
+    }
+
+    // Fallback for isolated single-device unit tests that do not bootstrap managed_devices
+    return {
+      controllerId: "ctrl-primary",
+      device: {
+        id: "ctrl-primary",
+        name: "Primary UniFi Controller",
+        site_reference: "default",
+        enabled: true,
+      },
+    };
+  }
 
   function sendCachedEntry(req, res, entry, maxAgeSec) {
     const timing = res.__timing;
@@ -379,27 +657,28 @@ export function createRequestHandler({
     sendCachedEntry(req, res, entry, Math.max(0, Math.floor(ttlMs / 1000)));
   }
 
-  function resolveSnapshotForSite(requestedSiteId) {
-    if (!collector?.latestSnapshots || collector.latestSnapshots.size === 0) return null;
-    if (collector.latestSnapshots.has(requestedSiteId)) {
-      return collector.latestSnapshots.get(requestedSiteId);
+  function resolveSnapshotForSite(requestedSiteId, controllerId = "ctrl-primary") {
+    const activeCollector = getActiveCollector(controllerId);
+    if (!activeCollector?.latestSnapshots || activeCollector.latestSnapshots.size === 0) return null;
+    if (activeCollector.latestSnapshots.has(requestedSiteId)) {
+      return activeCollector.latestSnapshots.get(requestedSiteId);
     }
     if (!requestedSiteId || requestedSiteId === "default") {
-      const exactDefault = collector.latestSites?.rawSites?.find(
+      const exactDefault = activeCollector.latestSites?.rawSites?.find(
         (s) => s.internalReference === "default" || s.id === "default"
       );
-      if (exactDefault && collector.latestSnapshots.has(String(exactDefault.id))) {
-        return collector.latestSnapshots.get(String(exactDefault.id));
+      if (exactDefault && activeCollector.latestSnapshots.has(String(exactDefault.id))) {
+        return activeCollector.latestSnapshots.get(String(exactDefault.id));
       }
-      return collector.latestSnapshots.values().next().value || null;
+      return activeCollector.latestSnapshots.values().next().value || null;
     }
-    return collector.latestSnapshots.values().next().value || null;
+    return activeCollector.latestSnapshots.values().next().value || null;
   }
 
-  function getCollectionState(siteId) {
-    const collectorHealth = collector?.getHealth();
+  function getCollectionState(siteId, controllerId = "ctrl-primary") {
+    const collectorHealth = getActiveCollector(controllerId)?.getHealth();
     return (
-      collectionStateBySite.get(siteId) ?? {
+      collectionStateBySite.get(`${controllerId}:${siteId}`) ?? {
         last_successful_collection_at: collectorHealth?.last_successful_collection_at ?? null,
         last_attempt_at: collectorHealth?.last_attempt_at ?? null,
         last_error_at: collectorHealth?.last_error_at ?? null,
@@ -409,20 +688,20 @@ export function createRequestHandler({
     );
   }
 
-  function recordCollectionSuccess(siteId, timestamp) {
+  function recordCollectionSuccess(siteId, timestamp, controllerId = "ctrl-primary") {
     const state = {
       last_successful_collection_at: timestamp,
       last_attempt_at: timestamp,
-      last_error_at: getCollectionState(siteId).last_error_at,
+      last_error_at: getCollectionState(siteId, controllerId).last_error_at,
       last_error: null,
       consecutive_failures: 0,
     };
-    collectionStateBySite.set(siteId, state);
+    collectionStateBySite.set(`${controllerId}:${siteId}`, state);
     return state;
   }
 
-  function recordCollectionError(siteId, err) {
-    const prev = getCollectionState(siteId);
+  function recordCollectionError(siteId, err, controllerId = "ctrl-primary") {
+    const prev = getCollectionState(siteId, controllerId);
     const nowIso = new Date().toISOString();
     const state = {
       last_successful_collection_at: prev.last_successful_collection_at,
@@ -431,7 +710,7 @@ export function createRequestHandler({
       last_error: err?.message || "Collection failed",
       consecutive_failures: prev.consecutive_failures + 1,
     };
-    collectionStateBySite.set(siteId, state);
+    collectionStateBySite.set(`${controllerId}:${siteId}`, state);
     return state;
   }
 
@@ -449,14 +728,100 @@ export function createRequestHandler({
       url.searchParams.get("siteId") || url.searchParams.get("site_id") || "default";
     const requestedDevice =
       url.searchParams.get("deviceId") || url.searchParams.get("device_id") || undefined;
+    let activeControllerId = "ctrl-primary";
 
     try {
+      // Explicit public read-only display allow-list (unauthenticated, GET-only, allow-listed fields only)
+      if (
+        PUBLIC_ROUTE_ALLOWLIST.has(pathname) ||
+        pathname.startsWith("/api/public/display/")
+      ) {
+        const displayConfig = displayService.getConfig();
+        try {
+          if (req.method !== "GET") {
+            return sendPublicJson(
+              res,
+              405,
+              { error: "Method not allowed" },
+              displayConfig,
+              { extraHeaders: { Allow: "GET" } }
+            );
+          }
+          const enforcedConfig = displayService.enforceAccess(req, url);
+          if (pathname === "/display") {
+            return sendPublicJson(
+              res,
+              200,
+              { status: "ok", mode: "public_display" },
+              enforcedConfig
+            );
+          }
+          if (!PUBLIC_ROUTE_ALLOWLIST.has(pathname)) {
+            return sendPublicJson(res, 404, { error: "Display unavailable" }, enforcedConfig);
+          }
+          const params = displayService.validateQueryParams(url);
+          if (pathname === "/api/public/display/config") {
+            const payload = displayService.getPublicConfig({
+              deviceId: params.deviceId,
+              config: enforcedConfig,
+            });
+            return sendPublicJson(res, 200, payload, enforcedConfig, { maxAgeSec: 15 });
+          }
+          if (pathname === "/api/public/display/access-points") {
+            const payload = displayService.getPublicAccessPoints({
+              deviceId: params.deviceId,
+              config: enforcedConfig,
+            });
+            return sendPublicJson(res, 200, payload, enforcedConfig, { maxAgeSec: 15 });
+          }
+          if (pathname === "/api/public/display/summary") {
+            const dbT0 = performance.now();
+            const payload = await displayService.getPublicSummary({
+              deviceId: params.deviceId,
+              apId: params.apId,
+              range: params.range,
+              config: enforcedConfig,
+            });
+            timing.addDb(performance.now() - dbT0);
+            return sendPublicJson(res, 200, payload, enforcedConfig, { maxAgeSec: 15 });
+          }
+          return sendPublicJson(res, 404, { error: "Display unavailable" }, enforcedConfig);
+        } catch (pubErr) {
+          const status = pubErr.statusCode || 404;
+          const safeMsg =
+            status === 400
+              ? "Invalid request parameters"
+              : status === 429
+                ? "Too many requests"
+                : status === 405
+                  ? "Method not allowed"
+                  : status === 503
+                    ? "Service unavailable"
+                    : "Display unavailable";
+          const extraHeaders = {};
+          if (status === 429 && pubErr.retryAfterSec) {
+            extraHeaders["Retry-After"] = String(pubErr.retryAfterSec);
+          }
+          return sendPublicJson(res, status, { error: safeMsg }, displayConfig, { extraHeaders });
+        }
+      }
+
+      // Every route outside the explicit public allow-list requires valid authentication
+      requireAuthenticated(req);
+
       if (pathname === "/api/v1/health") {
+        const defaultCtrl = store.registry.getDefaultEnabledDevice();
+        const defaultCollector = defaultCtrl
+          ? getActiveCollector(defaultCtrl.id)
+          : collector;
         return sendJson(res, 200, {
           status: "ok",
           mode: "unifi_integration_v1",
-          phase: 3,
-          collector_running: Boolean(collector?.running),
+          phase: 13,
+          collector_running: Boolean(
+            orchestrator ? orchestrator.running : defaultCollector?.running
+          ),
+          managed_devices: store.registry.listDevices({ includeDisabled: true }).length,
         });
       }
 
@@ -477,15 +842,261 @@ export function createRequestHandler({
         });
       }
 
+      // ---- Phase 12: Multi-Device Registry & User Device Preference Endpoints ----
+
+      if (pathname === "/api/v1/users/me/preferences/selected-device") {
+        const { actor } = getRequestRole(req);
+        if (req.method === "PUT") {
+          const body = await readJsonBody(req);
+          const nextId = String(body?.controller_id || body?.managedDeviceId || "").trim();
+          const saved = store.registry.setSelectedDevicePreference(actor, nextId);
+          return sendJson(res, 200, {
+            data: { selected_device_id: saved?.selected_controller_id ?? null },
+            meta: buildMeta("user_preferences", new Date().toISOString()),
+          });
+        }
+        const selectedPref = store.registry.getSelectedDevicePreference(actor);
+        const selectedId = selectedPref?.selected_controller_id ?? null;
+        const resolved = selectedId ? store.registry.getDevice(selectedId) : null;
+        const effective =
+          resolved && resolved.enabled
+            ? resolved
+            : store.registry.getDefaultEnabledDevice();
+        return sendJson(res, 200, {
+          data: {
+            selected_device_id: effective?.id ?? null,
+            saved_device_id: selectedId,
+          },
+          meta: buildMeta("user_preferences", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/devices/managed") {
+        if (req.method === "POST") {
+          const ctx = requirePermission(req, ["manage_devices"]);
+          const body = await readJsonBody(req);
+          const created = await store.registry.createDevice(body, {
+            actor: ctx.actor,
+            allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+          });
+          orchestrator?.syncRegistry();
+          return sendJson(res, 201, {
+            data: created,
+            meta: buildMeta("managed_devices", new Date().toISOString(), {
+              controller_id: created.id,
+            }),
+          });
+        }
+        const includeDisabled = url.searchParams.get("includeDisabled") !== "false";
+        const devices = store.registry.listDevices({ includeDisabled });
+        const { actor } = getRequestRole(req);
+        const savedId = store.registry.getSelectedDevicePreference(actor)?.selected_controller_id ?? null;
+        const defaultDev = store.registry.getDefaultEnabledDevice();
+        return sendJson(res, 200, {
+          data: devices,
+          meta: {
+            ...buildMeta("managed_devices", new Date().toISOString()),
+            default_device_id: defaultDev?.id ?? null,
+            selected_device_id:
+              savedId && devices.some((d) => d.id === savedId && d.enabled)
+                ? savedId
+                : defaultDev?.id ?? null,
+          },
+        });
+      }
+
+      if (pathname === "/api/v1/devices/managed/test" && req.method === "POST") {
+        const ctx = requirePermission(req, ["manage_devices"]);
+        connectionTestRateLimiter.check(ctx.actor);
+        const body = await readJsonBody(req);
+        const result = await store.registry.testConnection({
+          id: body?.id,
+          base_url: body?.base_url,
+          api_key: body?.api_key,
+          verify_tls: body?.verify_tls,
+          actor: ctx.actor,
+          allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+        });
+        return sendJson(res, 200, {
+          data: result,
+          meta: buildMeta("managed_device_probe", new Date().toISOString()),
+        });
+      }
+
+      if (pathname.startsWith("/api/v1/devices/managed/")) {
+        const rest = pathname.slice("/api/v1/devices/managed/".length);
+        const parts = rest.split("/").filter(Boolean);
+        const targetId = decodeURIComponent(parts[0] || "");
+        if (!targetId) {
+          return sendJson(res, 400, { error: "Missing managed device ID" });
+        }
+
+        if (parts.length === 1) {
+          if (req.method === "PATCH") {
+            const ctx = requirePermission(req, ["manage_devices"]);
+            const body = await readJsonBody(req);
+            const updated = await store.registry.updateDevice(targetId, body, {
+              actor: ctx.actor,
+              allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+            });
+            if (!updated) {
+              return sendJson(res, 404, { error: `Managed device '${targetId}' not found` });
+            }
+            responseCache.invalidateMatching(`ctrl=${targetId}`);
+            orchestrator?.syncRegistry();
+            return sendJson(res, 200, {
+              data: updated,
+              meta: buildMeta("managed_devices", new Date().toISOString(), {
+                controller_id: targetId,
+              }),
+            });
+          }
+          if (req.method === "DELETE") {
+            const ctx = requirePermission(req, ["manage_devices"]);
+            let replacementDeviceId = url.searchParams.get("replacementDeviceId") || null;
+            if (!replacementDeviceId && req.headers["content-length"] && Number(req.headers["content-length"]) > 0) {
+              const body = await readJsonBody(req);
+              replacementDeviceId = body?.replacementDeviceId || null;
+            }
+            const resDelete = store.registry.deactivateDevice(targetId, {
+              actor: ctx.actor,
+              replacementDeviceId,
+            });
+            if (!resDelete) {
+              return sendJson(res, 404, { error: `Managed device '${targetId}' not found` });
+            }
+            responseCache.invalidateMatching(`ctrl=${targetId}`);
+            orchestrator?.syncRegistry();
+            return sendJson(res, 200, {
+              data: resDelete,
+              meta: buildMeta("managed_devices", new Date().toISOString()),
+            });
+          }
+          const dev = store.registry.getDevice(targetId);
+          if (!dev) {
+            return sendJson(res, 404, { error: `Managed device '${targetId}' not found` });
+          }
+          return sendJson(res, 200, {
+            data: dev,
+            meta: buildMeta("managed_devices", dev.updated_at_utc, { controller_id: targetId }),
+          });
+        }
+
+        if (parts.length === 2 && parts[1] === "credential" && req.method === "PUT") {
+          const ctx = requirePermission(req, ["manage_devices"]);
+          const body = await readJsonBody(req);
+          const rotated = store.registry.replaceCredential(targetId, body, {
+            actor: ctx.actor,
+          });
+          if (!rotated) {
+            return sendJson(res, 404, { error: `Managed device '${targetId}' not found` });
+          }
+          responseCache.invalidateMatching(`ctrl=${targetId}`);
+          orchestrator?.syncRegistry();
+          return sendJson(res, 200, {
+            data: rotated,
+            meta: buildMeta("managed_devices", new Date().toISOString(), {
+              controller_id: targetId,
+            }),
+          });
+        }
+
+        if (parts.length === 2 && parts[1] === "test" && req.method === "POST") {
+          const ctx = requirePermission(req, ["manage_devices"]);
+          connectionTestRateLimiter.check(ctx.actor);
+          const result = await store.registry.testConnection({
+            id: targetId,
+            actor: ctx.actor,
+            allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+          });
+          return sendJson(res, 200, {
+            data: result,
+            meta: buildMeta("managed_device_probe", new Date().toISOString(), {
+              controller_id: targetId,
+            }),
+          });
+        }
+
+        if (parts.length === 2 && parts[1] === "sync" && req.method === "POST") {
+          const ctx = requirePermission(req, ["manage_devices"]);
+          if (orchestrator) {
+            const syncRes = await orchestrator.triggerSync(targetId, { actor: ctx.actor });
+            overviewTopUsage.invalidateCache(targetId);
+            return sendJson(res, 200, {
+              data: syncRes,
+              meta: buildMeta("multi_device_orchestrator", new Date().toISOString(), {
+                controller_id: targetId,
+              }),
+            });
+          }
+          const activeCol = getActiveCollector(targetId);
+          if (!activeCol) {
+            return sendJson(res, 404, { error: `No collector runtime for '${targetId}'` });
+          }
+          const colRes = await activeCol.collectFullSnapshot();
+          responseCache.invalidateMatching(`ctrl=${targetId}`);
+          return sendJson(res, 200, {
+            data: { controller_id: targetId, ok: colRes.status === "success", collector: colRes },
+            meta: buildMeta("collector_scheduler", new Date().toISOString(), {
+              controller_id: targetId,
+            }),
+          });
+        }
+
+        if (parts.length === 2 && parts[1] === "audit") {
+          requirePermission(req, ["manage_devices", "view_audit"]);
+          const limitRaw = Number(url.searchParams.get("limit") || "50");
+          const logs = store.registry.getAuditLog({
+            controllerId: targetId,
+            limit: Number.isFinite(limitRaw) ? Math.min(Math.max(1, limitRaw), 250) : 50,
+          });
+          return sendJson(res, 200, {
+            data: logs,
+            meta: buildMeta("managed_device_audit_log", logs[0]?.created_at_utc ?? null, {
+              controller_id: targetId,
+            }),
+          });
+        }
+      }
+
+      if (pathname === "/api/v1/admin/overview") {
+        requirePermission(req, ["manage_users", "view_audit"]);
+        const scopedCtrl = url.searchParams.get("managedDeviceId") || null;
+        const data = store.queryAdminOverview({
+          collector: scopedCtrl ? getActiveCollector(scopedCtrl) : collector,
+          inventorySync: scopedCtrl ? getActiveInventorySync(scopedCtrl) : inventorySync,
+          flowSync: scopedCtrl ? getActiveFlowSync(scopedCtrl) : flowSync,
+          packetCapture,
+          controllerId: scopedCtrl,
+        });
+        return sendJson(res, 200, {
+          data: {
+            ...data,
+            managed_devices_health: orchestrator ? orchestrator.getDiagnosticsSummary() : null,
+          },
+          meta: buildMeta("system_governance", new Date().toISOString()),
+        });
+      }
+
+      // ---- Device-Scoped Execution Context (Phase 12) ----
+      const resolvedDeviceCtx = resolveManagedDeviceContext(req, url);
+      const controllerId = resolvedDeviceCtx.controllerId;
+      activeControllerId = controllerId;
+      const activeCollector = getActiveCollector(controllerId);
+      const activeInventorySync = getActiveInventorySync(controllerId);
+      const activeFlowSync = getActiveFlowSync(controllerId);
+      const activeDnsIngestor = getActiveDnsIngestor(controllerId);
+
       // ---- Phase 3 Collector & Historical Endpoints (read from persistent store) ----
 
       if (pathname === "/api/v1/diagnostics/collector") {
-        const health = collector?.getHealth() ?? { running: false, stale: true };
-        const recentRuns = store.queryCollectionRuns({ limit: 5 });
+        const health = activeCollector?.getHealth() ?? { running: false, stale: true };
+        const recentRuns = store.queryCollectionRuns({ limit: 5, controllerId });
         return sendJson(res, 200, {
-          data: { ...health, recent_runs: recentRuns },
+          data: { ...health, controller_id: controllerId, recent_runs: recentRuns },
           meta: buildMeta("collector_scheduler", health.last_successful_collection_at, {
             stale: health.stale,
+            controller_id: controllerId,
           }),
         });
       }
@@ -493,10 +1104,12 @@ export function createRequestHandler({
       if (pathname === "/api/v1/diagnostics/collection-history") {
         const limitRaw = Number(url.searchParams.get("limit") || "50");
         const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, limitRaw), 200) : 50;
-        const runs = store.queryCollectionRuns({ limit });
+        const runs = store.queryCollectionRuns({ limit, controllerId });
         return sendJson(res, 200, {
           data: runs,
-          meta: buildMeta("sqlite_history", runs[0]?.started_at ?? null),
+          meta: buildMeta("sqlite_history", runs[0]?.started_at ?? null, {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -507,11 +1120,12 @@ export function createRequestHandler({
           to: url.searchParams.get("to") || undefined,
           interval: url.searchParams.get("interval") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const points = store.queryWanHistory({
           ...win,
           siteId,
           deviceId: requestedDevice,
+          controllerId,
         });
         return sendJson(res, 200, {
           data: points,
@@ -519,6 +1133,7 @@ export function createRequestHandler({
             points.length > 0 ? "sqlite_history" : "not_collected",
             points.at(-1)?.timestamp ?? null,
             {
+              controller_id: controllerId,
               from: win.from,
               to: win.to,
               interval: win.intervalLabel,
@@ -540,19 +1155,21 @@ export function createRequestHandler({
           to: url.searchParams.get("to") || undefined,
           interval: url.searchParams.get("interval") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const points = store.queryDeviceHistory({
           ...win,
           siteId,
           deviceId: requestedDevice,
+          controllerId,
         });
-        const storedDevices = store.queryStoredDevices(siteId);
+        const storedDevices = store.queryStoredDevices(siteId, controllerId);
         return sendJson(res, 200, {
           data: { points, devices: storedDevices },
           meta: buildMeta(
             points.length > 0 ? "sqlite_history" : "not_collected",
             points.at(-1)?.timestamp ?? null,
             {
+              controller_id: controllerId,
               from: win.from,
               to: win.to,
               interval: win.intervalLabel,
@@ -569,18 +1186,19 @@ export function createRequestHandler({
           to: url.searchParams.get("to") || undefined,
           interval: url.searchParams.get("interval") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const points = store.queryClientHistory({
           ...win,
           siteId,
           deviceId: requestedDevice ?? null,
+          controllerId,
         });
         return sendJson(res, 200, {
           data: points,
           meta: buildMeta(
             points.length > 0 ? "sqlite_history" : "not_collected",
             points.at(-1)?.timestamp ?? null,
-            { from: win.from, to: win.to, interval: win.intervalLabel }
+            { controller_id: controllerId, from: win.from, to: win.to, interval: win.intervalLabel }
           ),
         });
       }
@@ -592,15 +1210,17 @@ export function createRequestHandler({
           to: url.searchParams.get("to") || undefined,
           interval: url.searchParams.get("interval") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const transitions = store.queryDeviceStatusHistory({
           ...win,
           siteId,
           deviceId: requestedDevice,
+          controllerId,
         });
         return sendJson(res, 200, {
           data: transitions,
           meta: buildMeta("sqlite_history", transitions[0]?.time ?? null, {
+            controller_id: controllerId,
             from: win.from,
             to: win.to,
           }),
@@ -614,10 +1234,10 @@ export function createRequestHandler({
           to: url.searchParams.get("to") || undefined,
           interval: url.searchParams.get("interval") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
-        const summary = store.queryTrafficAnalytics({ ...win, siteId });
-        const wanSeries = store.queryWanHistory({ ...win, siteId, deviceId: requestedDevice });
-        const clientSeries = store.queryClientHistory({ ...win, siteId });
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+        const summary = store.queryTrafficAnalytics({ ...win, siteId, controllerId });
+        const wanSeries = store.queryWanHistory({ ...win, siteId, deviceId: requestedDevice, controllerId });
+        const clientSeries = store.queryClientHistory({ ...win, siteId, controllerId });
         return sendJson(res, 200, {
           data: {
             summary,
@@ -628,6 +1248,7 @@ export function createRequestHandler({
             wanSeries.length > 0 || clientSeries.length > 0 ? "sqlite_history" : "not_collected",
             wanSeries.at(-1)?.timestamp ?? clientSeries.at(-1)?.timestamp ?? null,
             {
+              controller_id: controllerId,
               from: win.from,
               to: win.to,
               interval: win.intervalLabel,
@@ -643,11 +1264,12 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
-        const top = store.queryTopDevices({ ...win, siteId });
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+        const top = store.queryTopDevices({ ...win, siteId, controllerId });
         return sendJson(res, 200, {
           data: top,
           meta: buildMeta(top.length > 0 ? "sqlite_history" : "not_collected", win.to, {
+            controller_id: controllerId,
             from: win.from,
             to: win.to,
           }),
@@ -658,14 +1280,14 @@ export function createRequestHandler({
         const requestedRange = url.searchParams.get("range") || "1h";
         const effectiveRange = requestedRange === "live" ? "15m" : requestedRange;
         const win = resolveTimeWindow({ range: effectiveRange });
-        const siteId = resolveStoredSiteId(store, requestedSite);
-        const points = store.queryWanHistory({ ...win, siteId });
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+        const points = store.queryWanHistory({ ...win, siteId, controllerId });
         return sendJson(res, 200, {
           data: points,
           meta: buildMeta(
             points.length > 0 ? "sqlite_history" : "not_collected",
             points.at(-1)?.timestamp ?? null,
-            { from: win.from, to: win.to, interval: win.intervalLabel }
+            { controller_id: controllerId, from: win.from, to: win.to, interval: win.intervalLabel }
           ),
         });
       }
@@ -674,7 +1296,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/traffic/overview") {
         return await sendCached(req, res, {
-          key: `traffic:overview:${url.searchParams.toString()}`,
+          key: `traffic:overview:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           compute: () => {
             const dbT0 = performance.now();
@@ -683,28 +1305,28 @@ export function createRequestHandler({
               from: url.searchParams.get("from") || undefined,
               to: url.searchParams.get("to") || undefined,
             });
-            const siteId = resolveStoredSiteId(store, requestedSite);
-            const summary = store.queryTrafficAnalytics({ ...win, siteId });
-            const wanSeries = store.queryWanHistory({ ...win, siteId });
-            const wanInterfaces = store.queryWanInterfaces(siteId);
-            const apUplinks = store.queryDeviceUplinkTraffic({ ...win, siteId });
-            const flowStats = store.queryLatestFlowStats("all");
-            const subsystemHealth = store.querySubsystemHealthLatest("all");
-            const flowApps = store.queryFlowApplications({ ...win, siteId: "all" });
-            const flowTalkers = store.queryFlowTopTalkers({ ...win, siteId: "all", limit: 5 });
+            const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+            const summary = store.queryTrafficAnalytics({ ...win, siteId, controllerId });
+            const wanSeries = store.queryWanHistory({ ...win, siteId, controllerId });
+            const wanInterfaces = store.queryWanInterfaces(siteId, controllerId);
+            const apUplinks = store.queryDeviceUplinkTraffic({ ...win, siteId, controllerId });
+            const flowStats = store.queryLatestFlowStats("all", controllerId);
+            const subsystemHealth = store.querySubsystemHealthLatest("all", controllerId);
+            const flowApps = store.queryFlowApplications({ ...win, siteId: "all", controllerId });
+            const flowTalkers = store.queryFlowTopTalkers({ ...win, siteId: "all", limit: 5, controllerId });
 
             const applications =
               flowApps.apps.length > 0
                 ? flowApps.apps
-                : store.queryApplicationTraffic({ ...win, siteId });
+                : store.queryApplicationTraffic({ ...win, siteId, controllerId });
             const categories =
               flowApps.categories.length > 0
                 ? flowApps.categories
-                : store.queryCategoryTraffic({ ...win, siteId });
+                : store.queryCategoryTraffic({ ...win, siteId, controllerId });
             const topTalkers =
               flowTalkers.length > 0
                 ? flowTalkers
-                : store.queryTopTalkers({ ...win, siteId, limit: 5 });
+                : store.queryTopTalkers({ ...win, siteId, limit: 5, controllerId });
             timing.addDb(performance.now() - dbT0);
 
             return {
@@ -729,6 +1351,7 @@ export function createRequestHandler({
                 wanSeries.length > 0 || apUplinks.length > 0 ? "sqlite_history" : "not_collected",
                 wanSeries.at(-1)?.timestamp ?? null,
                 {
+                  controller_id: controllerId,
                   from: win.from,
                   to: win.to,
                   interval: win.intervalLabel,
@@ -742,7 +1365,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/traffic/top-talkers") {
         return await sendCached(req, res, {
-          key: `traffic:talkers:${url.searchParams.toString()}`,
+          key: `traffic:talkers:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           compute: () => {
             const dbT0 = performance.now();
@@ -752,19 +1375,20 @@ export function createRequestHandler({
               to: url.searchParams.get("to") || undefined,
             });
             const direction = url.searchParams.get("direction") || "both";
-            const siteId = resolveStoredSiteId(store, requestedSite);
+            const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
             const flowClients = store.queryFlowTopTalkers({
               ...win,
               siteId: "all",
               direction,
               limit: 50,
+              controllerId,
             });
             const clients =
               flowClients.length > 0
                 ? flowClients
-                : store.queryTopTalkers({ ...win, siteId, direction, limit: 50 });
-            const apUplinks = store.queryDeviceUplinkTraffic({ ...win, siteId });
-            const flowStats = store.queryLatestFlowStats("all");
+                : store.queryTopTalkers({ ...win, siteId, direction, limit: 50, controllerId });
+            const apUplinks = store.queryDeviceUplinkTraffic({ ...win, siteId, controllerId });
+            const flowStats = store.queryLatestFlowStats("all", controllerId);
             timing.addDb(performance.now() - dbT0);
 
             return {
@@ -782,7 +1406,7 @@ export function createRequestHandler({
               meta: buildMeta(
                 clients.length > 0 ? "unifi_v2_traffic_flows" : "not_collected",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -791,7 +1415,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/traffic/applications") {
         return await sendCached(req, res, {
-          key: `traffic:apps:${url.searchParams.toString()}`,
+          key: `traffic:apps:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           compute: () => {
             const dbT0 = performance.now();
@@ -801,18 +1425,18 @@ export function createRequestHandler({
               to: url.searchParams.get("to") || undefined,
             });
             const search = url.searchParams.get("search") || "";
-            const siteId = resolveStoredSiteId(store, requestedSite);
-            const flowApps = store.queryFlowApplications({ ...win, siteId: "all" });
+            const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+            const flowApps = store.queryFlowApplications({ ...win, siteId: "all", controllerId });
             const applications =
               flowApps.apps.length > 0
                 ? flowApps.apps
-                : store.queryApplicationTraffic({ ...win, siteId });
+                : store.queryApplicationTraffic({ ...win, siteId, controllerId });
             const categories =
               flowApps.categories.length > 0
                 ? flowApps.categories
-                : store.queryCategoryTraffic({ ...win, siteId });
-            const flowStats = store.queryLatestFlowStats("all");
-            const catalog = store.queryDpiCatalogSummary({ search, limit: 100 });
+                : store.queryCategoryTraffic({ ...win, siteId, controllerId });
+            const flowStats = store.queryLatestFlowStats("all", controllerId);
+            const catalog = store.queryDpiCatalogSummary({ search, limit: 100, controllerId });
             timing.addDb(performance.now() - dbT0);
             const usageAvailable =
               applications.length > 0 ||
@@ -824,7 +1448,7 @@ export function createRequestHandler({
                 applications,
                 categories,
                 websites: flowApps.websites ?? [],
-                custom_apps: store.queryCustomAppRules(),
+                custom_apps: store.queryCustomAppRules(controllerId),
                 daily_top_apps: flowStats?.top_apps ?? [],
                 daily_top_destinations: flowStats?.top_destinations ?? [],
                 usage_available: usageAvailable,
@@ -834,6 +1458,7 @@ export function createRequestHandler({
                 catalog,
               },
               meta: buildMeta(usageAvailable ? "unifi_v2_traffic_flows" : "not_collected", win.to, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -846,22 +1471,25 @@ export function createRequestHandler({
         if (req.method === "POST") {
           const body = await readJsonBody(req);
           const result = store.upsertCustomAppRule({
+            controllerId,
             domainPattern: body?.domain_pattern || body?.domain,
             appName: body?.app_name,
             categoryName: body?.category_name || "Custom Applications",
           });
-          overviewTopUsage.invalidateCache();
-          responseCache.invalidatePrefix("traffic:");
-          responseCache.invalidatePrefix("topUsage:");
-          responseCache.invalidatePrefix("dashboard:");
+          overviewTopUsage.invalidateCache(controllerId);
+          responseCache.invalidateMatching(`ctrl=${controllerId}`);
           return sendJson(res, 201, {
             data: result,
-            meta: buildMeta("custom_application_rules", new Date().toISOString()),
+            meta: buildMeta("custom_application_rules", new Date().toISOString(), {
+              controller_id: controllerId,
+            }),
           });
         }
         return sendJson(res, 200, {
-          data: store.queryCustomAppRules(),
-          meta: buildMeta("custom_application_rules", new Date().toISOString()),
+          data: store.queryCustomAppRules(controllerId),
+          meta: buildMeta("custom_application_rules", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -869,19 +1497,17 @@ export function createRequestHandler({
         const ruleId = decodeURIComponent(
           pathname.slice("/api/v1/traffic/custom-apps/".length)
         );
-        const ok = store.deleteCustomAppRule(ruleId);
+        const ok = store.deleteCustomAppRule(ruleId, controllerId);
         if (!ok) {
           return sendJson(res, 404, { error: `Custom app rule ${ruleId} not found` });
         }
-        overviewTopUsage.invalidateCache();
-        responseCache.invalidatePrefix("traffic:");
-        responseCache.invalidatePrefix("topUsage:");
-        responseCache.invalidatePrefix("dashboard:");
-        responseCache.invalidatePrefix("websites:");
-        responseCache.invalidatePrefix("unknown:");
+        overviewTopUsage.invalidateCache(controllerId);
+        responseCache.invalidateMatching(`ctrl=${controllerId}`);
         return sendJson(res, 200, {
-          data: { deleted: true, rules: store.queryCustomAppRules() },
-          meta: buildMeta("custom_application_rules", new Date().toISOString()),
+          data: { deleted: true, rules: store.queryCustomAppRules(controllerId) },
+          meta: buildMeta("custom_application_rules", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -900,6 +1526,7 @@ export function createRequestHandler({
         }
         const body = await readJsonBody(req);
         const promoted = store.promoteDomainRule({
+          controllerId,
           domain: body?.domain || body?.domain_pattern,
           appName: body?.app_name,
           categoryName: body?.category_name || "Custom Applications",
@@ -907,15 +1534,13 @@ export function createRequestHandler({
           reason: body?.reason || "",
           confirmMedium: Boolean(body?.confirm_medium ?? body?.confirmMedium),
         });
-        overviewTopUsage.invalidateCache();
-        responseCache.invalidatePrefix("websites:");
-        responseCache.invalidatePrefix("unknown:");
-        responseCache.invalidatePrefix("traffic:");
-        responseCache.invalidatePrefix("topUsage:");
-        responseCache.invalidatePrefix("dashboard:");
+        overviewTopUsage.invalidateCache(controllerId);
+        responseCache.invalidateMatching(`ctrl=${controllerId}`);
         return sendJson(res, 201, {
           data: promoted,
-          meta: buildMeta("custom_application_rules", new Date().toISOString()),
+          meta: buildMeta("custom_application_rules", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -927,18 +1552,22 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `websites:summary:${url.searchParams.toString()}:${ctx.role || "anon"}`,
+          key: `websites:summary:ctrl=${controllerId}:${url.searchParams.toString()}:${ctx.role || "anon"}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
-            const summary = store.queryWebsitesSummary({ ...win, siteId });
+            const summary = store.queryWebsitesSummary({ ...win, siteId, controllerId });
             timing.addDb(performance.now() - dbT0);
             return {
               data: summary,
-              meta: buildMeta("domain_visibility", win.to, { from: win.from, to: win.to }),
+              meta: buildMeta("domain_visibility", win.to, {
+                controller_id: controllerId,
+                from: win.from,
+                to: win.to,
+              }),
             };
           },
         });
@@ -959,14 +1588,15 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `websites:list:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
+          key: `websites:list:ctrl=${controllerId}:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
             const result = store.queryWebsitesList({
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -987,6 +1617,7 @@ export function createRequestHandler({
             return {
               data: result,
               meta: buildMeta(result.rows.length > 0 ? "domain_visibility" : "not_collected", win.to, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -1011,14 +1642,15 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `websites:dom-clients:${domain}:${url.searchParams.toString()}`,
+          key: `websites:dom-clients:ctrl=${controllerId}:${domain}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
             const result = store.queryWebsiteClients(domain, {
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1029,6 +1661,7 @@ export function createRequestHandler({
             return {
               data: result,
               meta: buildMeta(result.rows.length > 0 ? "domain_visibility" : "not_collected", win.to, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -1047,14 +1680,15 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `websites:detail:${domain}:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
+          key: `websites:detail:ctrl=${controllerId}:${domain}:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
             const detail = store.queryWebsiteDetail(domain, {
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1067,6 +1701,7 @@ export function createRequestHandler({
             return {
               data: detail,
               meta: buildMeta("domain_visibility", detail.aggregate.last_seen_utc, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -1091,14 +1726,15 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `websites:client-hist:${clientId}:${url.searchParams.toString()}`,
+          key: `websites:client-hist:ctrl=${controllerId}:${clientId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
             const resHist = store.queryClientWebsites(clientId, {
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1114,6 +1750,7 @@ export function createRequestHandler({
             return {
               data: resHist,
               meta: buildMeta(resHist.rows.length > 0 ? "domain_visibility" : "not_collected", win.to, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -1131,21 +1768,21 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `unknown:summary:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
+          key: `unknown:summary:ctrl=${controllerId}:${url.searchParams.toString()}:c=${includeClients ? 1 : 0}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
-            const summary = store.queryUnknownTrafficSummary({ ...win, siteId, includeClients });
+            const summary = store.queryUnknownTrafficSummary({ ...win, siteId, includeClients, controllerId });
             timing.addDb(performance.now() - dbT0);
             return {
               data: summary,
               meta: buildMeta(
                 summary.total_unknown_flows > 0 ? "unknown_flow_classifications" : "not_collected",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -1161,14 +1798,15 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `unknown:flows:${url.searchParams.toString()}:m=${maskClients ? 1 : 0}`,
+          key: `unknown:flows:ctrl=${controllerId}:${url.searchParams.toString()}:m=${maskClients ? 1 : 0}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
             const resFlows = store.queryUnknownTrafficFlows({
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1185,6 +1823,7 @@ export function createRequestHandler({
             return {
               data: resFlows,
               meta: buildMeta(resFlows.rows.length > 0 ? "unknown_flow_classifications" : "not_collected", win.to, {
+                controller_id: controllerId,
                 from: win.from,
                 to: win.to,
               }),
@@ -1196,16 +1835,22 @@ export function createRequestHandler({
       if (pathname === "/api/v1/diagnostics/domain-visibility") {
         const bypass = url.searchParams.get("fresh") === "1";
         return await sendCached(req, res, {
-          key: "websites:diagnostics",
+          key: `websites:diagnostics:ctrl=${controllerId}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           bypass,
           compute: () => {
             const dbT0 = performance.now();
-            const diag = store.queryDomainVisibilityDiagnostics({ dnsIngestor, packetCapture });
+            const diag = store.queryDomainVisibilityDiagnostics({
+              controllerId,
+              dnsIngestor: activeDnsIngestor,
+              packetCapture,
+            });
             timing.addDb(performance.now() - dbT0);
             return {
               data: diag,
-              meta: buildMeta("domain_visibility", new Date().toISOString()),
+              meta: buildMeta("domain_visibility", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             };
           },
         });
@@ -1220,20 +1865,21 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const detail = store.queryClientTrafficHistory({
           ...win,
           siteId,
           clientId,
           bucketSeconds: win.bucketSeconds,
+          controllerId,
         });
-        const clientsList = store.queryRankedClientList({ ...win, siteId, limit: 200 });
+        const clientsList = store.queryRankedClientList({ ...win, siteId, limit: 200, controllerId });
         const targetMac = detail.targetMac;
         const flowsRes = targetMac
-          ? store.queryTrafficFlows({ ...win, clientMac: targetMac, limit: 50 })
+          ? store.queryTrafficFlows({ ...win, clientMac: targetMac, limit: 50, controllerId })
           : { total: 0, rows: [] };
         const flowApps = targetMac
-          ? store.queryFlowApplications({ ...win, clientMac: targetMac })
+          ? store.queryFlowApplications({ ...win, clientMac: targetMac, controllerId })
           : { apps: [], categories: [] };
 
         const flowTotalBytes = flowApps.apps.reduce(
@@ -1312,7 +1958,7 @@ export function createRequestHandler({
                 ? "unifi_v2_traffic_flows"
                 : "not_collected",
             win.to,
-            { from: win.from, to: win.to, interval: win.intervalLabel }
+            { controller_id: controllerId, from: win.from, to: win.to, interval: win.intervalLabel }
           ),
         });
       }
@@ -1336,14 +1982,15 @@ export function createRequestHandler({
           }
           limit = parsedLimit;
         }
-        const resolvedSiteId = resolveStoredSiteId(store, requestedSite);
-        const cacheKey = `topUsage:summary:${url.searchParams.toString()}:u=${includeUsers ? 1 : 0}`;
+        const resolvedSiteId = resolveStoredSiteId(store, requestedSite, controllerId);
+        const cacheKey = `topUsage:summary:ctrl=${controllerId}:${url.searchParams.toString()}:u=${includeUsers ? 1 : 0}`;
         return await sendCached(req, res, {
           key: cacheKey,
           ttlMs: CACHE_TTL_POLICY_MS.topUsage,
           compute: () => {
             const dbT0 = performance.now();
             const payload = overviewTopUsage.getTopUsage({
+              controllerId,
               from: win.from,
               to: win.to,
               metric: url.searchParams.get("metric") || "total",
@@ -1365,7 +2012,7 @@ export function createRequestHandler({
                     ? "hourly_rollup"
                     : "unifi_v2_traffic_flows",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -1390,13 +2037,14 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const resolvedSiteId = resolveStoredSiteId(store, requestedSite);
+        const resolvedSiteId = resolveStoredSiteId(store, requestedSite, controllerId);
         return await sendCached(req, res, {
-          key: `topUsage:user:${clientId}:${url.searchParams.toString()}`,
+          key: `topUsage:user:ctrl=${controllerId}:${clientId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.topUsage,
           compute: () => {
             const dbT0 = performance.now();
             const detail = overviewTopUsage.getTopUsageUserDetail({
+              controllerId,
               clientId,
               from: win.from,
               to: win.to,
@@ -1413,7 +2061,7 @@ export function createRequestHandler({
                     ? "hourly_rollup"
                     : "unifi_v2_traffic_flows",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -1424,7 +2072,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/dashboard/top-applications") {
         return await sendCached(req, res, {
-          key: `dashboard:apps:${url.searchParams.toString()}`,
+          key: `dashboard:apps:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.dashboard,
           compute: () => {
             const dbT0 = performance.now();
@@ -1435,8 +2083,9 @@ export function createRequestHandler({
             });
             const limitRaw = Number(url.searchParams.get("limit") || "8");
             const sortBy = url.searchParams.get("sortBy") || "total_bytes";
-            const siteId = resolveStoredSiteId(store, requestedSite);
+            const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
             const result = store.queryDashboardTopApplications({
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1457,7 +2106,7 @@ export function createRequestHandler({
               meta: buildMeta(
                 result.items.length > 0 ? "unifi_v2_traffic_flows" : "not_collected",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -1466,7 +2115,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/dashboard/top-clients") {
         return await sendCached(req, res, {
-          key: `dashboard:clients:${url.searchParams.toString()}`,
+          key: `dashboard:clients:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.dashboard,
           compute: () => {
             const dbT0 = performance.now();
@@ -1477,8 +2126,9 @@ export function createRequestHandler({
             });
             const limitRaw = Number(url.searchParams.get("limit") || "8");
             const sortBy = url.searchParams.get("sortBy") || "total_bytes";
-            const siteId = resolveStoredSiteId(store, requestedSite);
+            const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
             const result = store.queryDashboardTopClients({
+              controllerId,
               from: win.from,
               to: win.to,
               siteId,
@@ -1499,7 +2149,7 @@ export function createRequestHandler({
               meta: buildMeta(
                 result.items.length > 0 ? "unifi_v2_traffic_flows" : "not_collected",
                 win.to,
-                { from: win.from, to: win.to }
+                { controller_id: controllerId, from: win.from, to: win.to }
               ),
             };
           },
@@ -1507,9 +2157,10 @@ export function createRequestHandler({
       }
 
       if (pathname === "/api/v1/investigation/traffic") {
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const limitRaw = Number(url.searchParams.get("limit") || "25");
         const result = store.queryWanBucketInvestigation({
+          controllerId,
           siteId,
           gatewayDeviceId: url.searchParams.get("gatewayDeviceId") || requestedDevice,
           timestamp: url.searchParams.get("timestamp") || undefined,
@@ -1528,6 +2179,7 @@ export function createRequestHandler({
                 : "not_collected",
             result.bucket_end,
             {
+              controller_id: controllerId,
               from: result.bucket_start,
               to: result.bucket_end,
               interval: `${result.interval_sec}s`,
@@ -1542,10 +2194,10 @@ export function createRequestHandler({
         if (!packetCapture) {
           return sendJson(res, 503, { error: "PacketCaptureManager not initialized" });
         }
-        const caps = await packetCapture.probeCapabilities();
+        const caps = await packetCapture.probeCapabilities({ controllerId, controller: managedDevice });
         return sendJson(res, 200, {
           data: caps,
-          meta: buildMeta("packet_capture_adapter", caps.probed_at_utc),
+          meta: buildMeta("packet_capture_adapter", caps.probed_at_utc, { controller_id: controllerId }),
         });
       }
 
@@ -1554,7 +2206,7 @@ export function createRequestHandler({
         if (!packetCapture) {
           return sendJson(res, 503, { error: "PacketCaptureManager not initialized" });
         }
-        const caps = await packetCapture.probeCapabilities();
+        const caps = await packetCapture.probeCapabilities({ controllerId, controller: managedDevice });
         const interfaces = caps.sources.flatMap((s) =>
           (s.interfaces || []).map((iface) => ({
             source_id: s.source_id,
@@ -1566,7 +2218,7 @@ export function createRequestHandler({
         );
         return sendJson(res, 200, {
           data: interfaces,
-          meta: buildMeta("packet_capture_adapter", caps.probed_at_utc),
+          meta: buildMeta("packet_capture_adapter", caps.probed_at_utc, { controller_id: controllerId }),
         });
       }
 
@@ -1575,12 +2227,15 @@ export function createRequestHandler({
         const sessionId = url.searchParams.get("sessionId") || undefined;
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const events = store.queryPacketAuditEvents({
+          controllerId,
           sessionId,
           limit: Number.isFinite(limitRaw) ? Math.min(Math.max(1, limitRaw), 250) : 100,
         });
         return sendJson(res, 200, {
           data: events,
-          meta: buildMeta("packet_audit_events", events[0]?.created_at_utc ?? null),
+          meta: buildMeta("packet_audit_events", events[0]?.created_at_utc ?? null, {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -1592,14 +2247,17 @@ export function createRequestHandler({
         const filename = String(url.searchParams.get("filename") || req.headers["x-capture-filename"] || "upload.pcap");
         const buf = await readBinaryBody(req, packetCapture.maxFileBytes);
         const session = packetCapture.importCaptureBuffer({
+          controllerId,
           buffer: buf,
           originalFilename: filename,
-          siteId: resolveStoredSiteId(store, requestedSite),
+          siteId: resolveStoredSiteId(store, requestedSite, controllerId),
           actor: ctx.actor,
         });
         return sendJson(res, 201, {
           data: session,
-          meta: buildMeta("pcap_import", session?.updated_at_utc ?? new Date().toISOString()),
+          meta: buildMeta("pcap_import", session?.updated_at_utc ?? new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -1611,7 +2269,8 @@ export function createRequestHandler({
           }
           const body = await readJsonBody(req);
           const session = packetCapture.createSession({
-            siteId: resolveStoredSiteId(store, body.siteId || requestedSite),
+            controllerId,
+            siteId: resolveStoredSiteId(store, body.siteId || requestedSite, controllerId),
             sourceId: body.source_id || body.sourceId || "udm_ssh_tcpdump",
             interfaceName: body.interface_name || body.interface || "br0",
             filterInput: body.filter ?? body.capture_filter ?? {},
@@ -1623,19 +2282,24 @@ export function createRequestHandler({
           });
           return sendJson(res, 201, {
             data: session,
-            meta: buildMeta(session.source_id, session.created_at_utc),
+            meta: buildMeta(session.source_id, session.created_at_utc, { controller_id: controllerId }),
           });
         }
         requirePermission(req, ["view_packet_headers", "manage_capture_policy"]);
         const limitRaw = Number(url.searchParams.get("limit") || "50");
-        const siteFilter = url.searchParams.get("siteId") ? resolveStoredSiteId(store, requestedSite) : undefined;
+        const siteFilter = url.searchParams.get("siteId")
+          ? resolveStoredSiteId(store, requestedSite, controllerId)
+          : undefined;
         const sessions = store.queryCaptureSessions({
+          controllerId,
           siteId: siteFilter,
           limit: Number.isFinite(limitRaw) ? Math.min(Math.max(1, limitRaw), 200) : 50,
         });
         return sendJson(res, 200, {
           data: sessions,
-          meta: buildMeta("packet_capture_sessions", sessions[0]?.updated_at_utc ?? null),
+          meta: buildMeta("packet_capture_sessions", sessions[0]?.updated_at_utc ?? null, {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -1653,57 +2317,68 @@ export function createRequestHandler({
         if (parts.length === 1) {
           if (req.method === "DELETE") {
             const ctx = requirePermission(req, "manage_capture_policy");
-            const deleted = packetCapture.deleteSession(sessionId, { actor: ctx.actor });
+            const deleted = packetCapture.deleteSession(sessionId, {
+              actor: ctx.actor,
+              controllerId,
+            });
             return sendJson(res, 200, {
               data: deleted,
-              meta: buildMeta("packet_capture_sessions", new Date().toISOString()),
+              meta: buildMeta("packet_capture_sessions", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             });
           }
           requirePermission(req, ["view_packet_headers", "manage_capture_policy"]);
-          const session = store.queryCaptureSession(sessionId);
+          const session = store.queryCaptureSession(sessionId, controllerId);
           if (!session) return sendJson(res, 404, { error: `Session ${sessionId} not found` });
           return sendJson(res, 200, {
             data: session,
-            meta: buildMeta(session.source_id, session.updated_at_utc),
+            meta: buildMeta(session.source_id, session.updated_at_utc, { controller_id: controllerId }),
           });
         }
 
         if (parts.length === 2 && parts[1] === "start" && req.method === "POST") {
           const ctx = requirePermission(req, "manage_capture_policy");
-          const session = await packetCapture.startSession(sessionId, { actor: ctx.actor });
+          const session = await packetCapture.startSession(sessionId, {
+            actor: ctx.actor,
+            controllerId,
+          });
           return sendJson(res, 200, {
             data: session,
-            meta: buildMeta(session.source_id, session.updated_at_utc),
+            meta: buildMeta(session.source_id, session.updated_at_utc, { controller_id: controllerId }),
           });
         }
 
         if (parts.length === 2 && parts[1] === "stop" && req.method === "POST") {
           const ctx = requirePermission(req, "manage_capture_policy");
-          const session = await packetCapture.stopSession(sessionId, { actor: ctx.actor });
+          const session = await packetCapture.stopSession(sessionId, {
+            actor: ctx.actor,
+            controllerId,
+          });
           return sendJson(res, 200, {
             data: session,
-            meta: buildMeta(session.source_id, session.updated_at_utc),
+            meta: buildMeta(session.source_id, session.updated_at_utc, { controller_id: controllerId }),
           });
         }
 
         if (parts.length === 2 && parts[1] === "stats") {
           requirePermission(req, ["view_packet_headers", "manage_capture_policy"]);
-          const session = store.queryCaptureSession(sessionId);
+          const session = store.queryCaptureSession(sessionId, controllerId);
           if (!session) return sendJson(res, 404, { error: `Session ${sessionId} not found` });
           const stats = store.queryCaptureStats(sessionId);
           return sendJson(res, 200, {
             data: { session, ...stats },
-            meta: buildMeta(session.source_id, session.updated_at_utc),
+            meta: buildMeta(session.source_id, session.updated_at_utc, { controller_id: controllerId }),
           });
         }
 
         if (parts.length === 2 && parts[1] === "download") {
           const ctx = requirePermission(req, "export_pcap");
-          const session = store.queryCaptureSession(sessionId);
+          const session = store.queryCaptureSession(sessionId, controllerId);
           if (!session || !session.file_id) {
             return sendJson(res, 404, { error: `Capture file for ${sessionId} not found` });
           }
-          const file = store.queryCaptureFile(session.file_id);
+          const file = store.queryCaptureFile(session.file_id, controllerId);
           if (!file || file.deleted_at_utc) {
             return sendJson(res, 404, { error: "Capture file deleted or unavailable" });
           }
@@ -1713,6 +2388,7 @@ export function createRequestHandler({
           }
           store.adjustFileActiveDownloads(file.file_id, 1);
           store.logPacketAudit({
+            controllerId,
             sessionId,
             action: "downloaded",
             actor: ctx.actor,
@@ -1741,11 +2417,12 @@ export function createRequestHandler({
 
         if (parts.length === 2 && parts[1] === "packets") {
           requirePermission(req, "view_packet_headers");
-          const session = store.queryCaptureSession(sessionId);
+          const session = store.queryCaptureSession(sessionId, controllerId);
           if (!session) return sendJson(res, 404, { error: `Session ${sessionId} not found` });
           const limitRaw = Number(url.searchParams.get("limit") || "100");
           const offsetRaw = Number(url.searchParams.get("offset") || "0");
           const resData = store.querySessionPackets(sessionId, {
+            controllerId,
             protocol: url.searchParams.get("protocol") || undefined,
             srcIp: url.searchParams.get("srcIp") || undefined,
             dstIp: url.searchParams.get("dstIp") || undefined,
@@ -1759,7 +2436,7 @@ export function createRequestHandler({
           return sendJson(res, 200, {
             data: resData.rows,
             total: resData.total,
-            meta: buildMeta(session.source_id, session.updated_at_utc),
+            meta: buildMeta(session.source_id, session.updated_at_utc, { controller_id: controllerId }),
           });
         }
 
@@ -1770,13 +2447,14 @@ export function createRequestHandler({
           const perms = ctx.hasExplicitRole ? BACKEND_ROLE_PERMS[ctx.role] : null;
           const allowPayload = wantsPayload && (!ctx.hasExplicitRole || perms?.has("view_packet_payload"));
           const detail = packetCapture.getPacketDetailWithPayload(sessionId, packetId, {
+            controllerId,
             includePayload: Boolean(allowPayload),
             actor: ctx.actor,
           });
           if (!detail) return sendJson(res, 404, { error: `Packet ${packetId} not found` });
           return sendJson(res, 200, {
             data: detail,
-            meta: buildMeta("pcap_decoder", detail.timestamp),
+            meta: buildMeta("pcap_decoder", detail.timestamp, { controller_id: controllerId }),
           });
         }
       }
@@ -1784,14 +2462,14 @@ export function createRequestHandler({
       // ---- Phase 8: Security Posture, Protocols, DNS/TLS, Conversations, Reports & Admin ----
 
       if (pathname === "/api/v1/security/sync" && req.method === "POST") {
-        const { client, siteId } = getLocalClient();
+        const { client, siteId } = getActiveLocalClient(controllerId);
         const startedAt = new Date().toISOString();
-        const secRunId = store.startSecuritySyncRun(startedAt);
+        const secRunId = store.startSecuritySyncRun(startedAt, controllerId);
         try {
           const rawPolicies = await client.getFirewallPolicies();
           const policies = rawPolicies.map((p) => normalizeFirewallPolicy(p, siteId, startedAt));
-          const upserted = store.upsertFirewallPolicies(policies);
-          if (flowSync) flowSync.lastPolicySyncAtMs = Date.now();
+          const upserted = store.upsertFirewallPolicies(policies, controllerId);
+          if (activeFlowSync) activeFlowSync.lastPolicySyncAtMs = Date.now();
           store.finishSecuritySyncRun(secRunId, {
             finishedAt: new Date().toISOString(),
             status: "ok",
@@ -1799,7 +2477,9 @@ export function createRequestHandler({
           });
           return sendJson(res, 200, {
             data: { status: "ok", policies_upserted: upserted },
-            meta: buildMeta("unifi_v2_firewall_policies", new Date().toISOString()),
+            meta: buildMeta("unifi_v2_firewall_policies", new Date().toISOString(), {
+              controller_id: controllerId,
+            }),
           });
         } catch (err) {
           store.finishSecuritySyncRun(secRunId, {
@@ -1817,9 +2497,10 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const limitRaw = Number(url.searchParams.get("limit") || "200");
         const data = store.querySecurityPosture({
+          controllerId,
           from: win.from,
           to: win.to,
           siteId,
@@ -1837,7 +2518,7 @@ export function createRequestHandler({
               ? "unifi_v2_firewall_policies + traffic_flows"
               : "not_collected",
             data.last_sync?.finished_at_utc ?? win.to,
-            { from: win.from, to: win.to }
+            { controller_id: controllerId, from: win.from, to: win.to }
           ),
         });
       }
@@ -1848,9 +2529,10 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const limitRaw = Number(url.searchParams.get("limit") || "50");
         const resData = store.queryProtocolBreakdown({
+          controllerId,
           from: win.from,
           to: win.to,
           siteId,
@@ -1864,7 +2546,7 @@ export function createRequestHandler({
           meta: buildMeta(
             resData.items.length > 0 ? "unifi_v2_traffic_flows" : "not_collected",
             win.to,
-            { from: win.from, to: win.to }
+            { controller_id: controllerId, from: win.from, to: win.to }
           ),
         });
       }
@@ -1875,9 +2557,10 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const data = store.queryDnsTlsMetadata({
+          controllerId,
           from: win.from,
           to: win.to,
           siteId,
@@ -1891,7 +2574,7 @@ export function createRequestHandler({
               ? "unifi_v2_flows + pcap_metadata"
               : "not_collected",
             win.to,
-            { from: win.from, to: win.to }
+            { controller_id: controllerId, from: win.from, to: win.to }
           ),
         });
       }
@@ -1902,9 +2585,10 @@ export function createRequestHandler({
           from: url.searchParams.get("from") || undefined,
           to: url.searchParams.get("to") || undefined,
         });
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const rows = store.queryConversations({
+          controllerId,
           from: win.from,
           to: win.to,
           siteId,
@@ -1913,6 +2597,7 @@ export function createRequestHandler({
         return sendJson(res, 200, {
           data: rows,
           meta: buildMeta(rows.length > 0 ? "unifi_v2_traffic_flows" : "not_collected", win.to, {
+            controller_id: controllerId,
             from: win.from,
             to: win.to,
           }),
@@ -1927,8 +2612,9 @@ export function createRequestHandler({
         });
         const type = url.searchParams.get("type") || "wan_summary";
         const format = (url.searchParams.get("format") || "json").toLowerCase();
-        const siteId = resolveStoredSiteId(store, requestedSite);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
         const dataset = store.queryReportDataset({
+          controllerId,
           type,
           from: win.from,
           to: win.to,
@@ -1941,7 +2627,7 @@ export function createRequestHandler({
           const csv = formatCsvReportInMb(dataset.columns, dataset.rows);
           res.writeHead(200, {
             "Content-Type": "text/csv; charset=utf-8",
-            "Content-Disposition": `attachment; filename="unifi_${safeType}_${win.from.slice(0, 10)}.csv"`,
+            "Content-Disposition": `attachment; filename="unifi_${controllerId}_${safeType}_${win.from.slice(0, 10)}.csv"`,
             "Cache-Control": "no-store",
           });
           res.end(csv);
@@ -1951,6 +2637,7 @@ export function createRequestHandler({
         return sendJson(res, 200, {
           data: {
             report_type: type,
+            controller_id: controllerId,
             generated_at_utc: new Date().toISOString(),
             from: win.from,
             to: win.to,
@@ -1958,21 +2645,11 @@ export function createRequestHandler({
             columns: dataset.columns,
             rows: dataset.rows,
           },
-          meta: buildMeta("sqlite_history", new Date().toISOString(), { from: win.from, to: win.to }),
-        });
-      }
-
-      if (pathname === "/api/v1/admin/overview") {
-        requirePermission(req, ["manage_users", "view_audit"]);
-        const data = store.queryAdminOverview({
-          collector,
-          inventorySync,
-          flowSync,
-          packetCapture,
-        });
-        return sendJson(res, 200, {
-          data,
-          meta: buildMeta("system_governance", new Date().toISOString()),
+          meta: buildMeta("sqlite_history", new Date().toISOString(), {
+            controller_id: controllerId,
+            from: win.from,
+            to: win.to,
+          }),
         });
       }
 
@@ -1987,6 +2664,7 @@ export function createRequestHandler({
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const offsetRaw = Number(url.searchParams.get("offset") || "0");
         const result = store.queryTrafficFlows({
+          controllerId,
           from: win.from,
           to: win.to,
           action: url.searchParams.get("action") || undefined,
@@ -2003,39 +2681,44 @@ export function createRequestHandler({
           meta: buildMeta(
             result.rows.length > 0 ? "unifi_v2_traffic_flows" : "not_collected",
             result.rows[0]?.observed_at_utc ?? null,
-            { from: win.from, to: win.to }
+            { controller_id: controllerId, from: win.from, to: win.to }
           ),
         });
       }
 
       if (pathname === "/api/v1/flows/sync" && req.method === "POST") {
-        if (!flowSync) {
-          return sendJson(res, 503, { error: "FlowSyncManager not initialized" });
+        if (!activeFlowSync) {
+          return sendJson(res, 503, { error: `FlowSyncManager not initialized for ${controllerId}` });
         }
-        const syncRes = await flowSync.syncOnce();
+        const syncRes = await activeFlowSync.syncOnce();
         return sendJson(res, 200, {
           data: syncRes,
-          meta: buildMeta("unifi_v2_traffic_flows", new Date().toISOString()),
+          meta: buildMeta("unifi_v2_traffic_flows", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/diagnostics/flows") {
         return await sendCached(req, res, {
-          key: `traffic:diag-flows:${flowSync?.retentionDays ?? 7}:${flowSync?.maxRows ?? 250000}`,
+          key: `traffic:diag-flows:ctrl=${controllerId}:${activeFlowSync?.retentionDays ?? 7}:${activeFlowSync?.maxRows ?? 250000}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
           compute: () => {
             const dbT0 = performance.now();
             const diag = store.queryFlowDiagnostics({
-              retentionDays: flowSync?.retentionDays ?? 7,
-              maxRows: flowSync?.maxRows ?? 250000,
+              controllerId,
+              retentionDays: activeFlowSync?.retentionDays ?? 7,
+              maxRows: activeFlowSync?.maxRows ?? 250000,
             });
             timing.addDb(performance.now() - dbT0);
             return {
               data: {
                 ...diag,
-                running: Boolean(flowSync?.running),
+                running: Boolean(activeFlowSync?.running),
               },
-              meta: buildMeta("unifi_v2_traffic_flows", diag.sync_runs[0]?.started_at_utc ?? null),
+              meta: buildMeta("unifi_v2_traffic_flows", diag.sync_runs[0]?.started_at_utc ?? null, {
+                controller_id: controllerId,
+              }),
             };
           },
         });
@@ -2049,6 +2732,7 @@ export function createRequestHandler({
         });
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const events = store.querySystemLog({
+          controllerId,
           from: win.from,
           to: win.to,
           category: url.searchParams.get("category") || undefined,
@@ -2060,7 +2744,7 @@ export function createRequestHandler({
           meta: buildMeta(
             events.length > 0 ? "unifi_v2_system_log" : "not_collected",
             events[0]?.occurred_at_utc ?? null,
-            { from: win.from, to: win.to }
+            { controller_id: controllerId, from: win.from, to: win.to }
           ),
         });
       }
@@ -2072,6 +2756,7 @@ export function createRequestHandler({
             return sendJson(res, 400, { error: "rule_id is required" });
           }
           const updated = store.updateAlertRule({
+            controllerId,
             rule_id: String(body.rule_id),
             threshold_value:
               body.threshold_value !== undefined ? Number(body.threshold_value) : undefined,
@@ -2085,8 +2770,8 @@ export function createRequestHandler({
           }
         }
         return sendJson(res, 200, {
-          data: store.queryAlertRules(),
-          meta: buildMeta("alert_engine", new Date().toISOString()),
+          data: store.queryAlertRules({ controllerId }),
+          meta: buildMeta("alert_engine", new Date().toISOString(), { controller_id: controllerId }),
         });
       }
 
@@ -2097,6 +2782,7 @@ export function createRequestHandler({
             return sendJson(res, 400, { error: "id and valid status (open|acknowledged|resolved) are required" });
           }
           const ok = store.updateAlertEventStatus({
+            controllerId,
             id: body.id,
             status: body.status,
             owner: body.owner,
@@ -2106,19 +2792,21 @@ export function createRequestHandler({
           }
         }
         const statusFilter = url.searchParams.get("status") || undefined;
-        const events = store.queryAlertEvents({ status: statusFilter, limit: 100 });
+        const events = store.queryAlertEvents({ controllerId, status: statusFilter, limit: 100 });
         return sendJson(res, 200, {
           data: events,
-          meta: buildMeta("alert_engine", events[0]?.last_seen ?? new Date().toISOString()),
+          meta: buildMeta("alert_engine", events[0]?.last_seen ?? new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/diagnostics/traffic") {
-        const siteId = resolveStoredSiteId(store, requestedSite);
-        const diag = store.queryTrafficDiagnostics(siteId);
+        const siteId = resolveStoredSiteId(store, requestedSite, controllerId);
+        const diag = store.queryTrafficDiagnostics(siteId, controllerId);
         let applicationVersion = null;
         try {
-          const { client } = getClient();
+          const { client } = getActiveClient(controllerId);
           const infoRes = await client.getInfoOptional();
           applicationVersion = infoRes.info?.applicationVersion ?? null;
         } catch {
@@ -2127,10 +2815,13 @@ export function createRequestHandler({
         return sendJson(res, 200, {
           data: {
             ...diag,
+            controller_id: controllerId,
             application_version: applicationVersion,
             capabilities: PHASE4_API_CAPABILITIES,
           },
-          meta: buildMeta("unifi_integration_v1", new Date().toISOString()),
+          meta: buildMeta("unifi_integration_v1", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -2138,55 +2829,62 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/diagnostics/inventory/capabilities") {
         try {
-          const { client, siteId, baseUrl } = getLocalClient();
+          const { client, siteId, baseUrl } = getActiveLocalClient(controllerId);
           const capabilities = await client.probeCapabilities();
-          if (inventorySync) inventorySync.lastCapabilities = capabilities;
+          if (activeInventorySync) activeInventorySync.lastCapabilities = capabilities;
           return sendJson(res, 200, {
             data: {
+              controller_id: controllerId,
               configured: true,
               base_url: baseUrl,
               site: siteId,
               probed_at_utc: new Date().toISOString(),
               capabilities,
             },
-            meta: buildMeta("unifi_local_controller", new Date().toISOString()),
+            meta: buildMeta("unifi_local_controller", new Date().toISOString(), {
+              controller_id: controllerId,
+            }),
           });
         } catch (err) {
           return sendJson(res, 200, {
             data: {
+              controller_id: controllerId,
               configured: false,
               error: err.message,
               probed_at_utc: new Date().toISOString(),
               capabilities: [],
             },
-            meta: buildMeta("not_collected", null),
+            meta: buildMeta("not_collected", null, { controller_id: controllerId }),
           });
         }
       }
 
       if (pathname === "/api/v1/diagnostics/inventory") {
         const invSite = url.searchParams.get("site") || "all";
-        const diag = store.queryInventoryDiagnostics(invSite);
+        const diag = store.queryInventoryDiagnostics(invSite, controllerId);
         let localConfigured = false;
         let localError = null;
         try {
-          getLocalClient();
+          getActiveLocalClient(controllerId);
           localConfigured = true;
         } catch (err) {
           localError = err.message;
         }
 
         // Cross-API count reconciliation against stored Integration API counts
-        const integrationDevices = store.queryStoredDevices("all").length;
+        const integrationDevices = store.queryStoredDevices("all", controllerId).length;
         const integrationClientsLatest = store.db
-          .prepare("SELECT normalized_count FROM client_snapshots WHERE device_id IS NULL ORDER BY time DESC LIMIT 1")
-          .get()?.normalized_count ?? null;
+          .prepare(
+            "SELECT normalized_count FROM client_snapshots WHERE controller_id = ? AND device_id IS NULL ORDER BY time DESC LIMIT 1"
+          )
+          .get(controllerId)?.normalized_count ?? null;
 
         return sendJson(res, 200, {
           data: {
+            controller_id: controllerId,
             local_configured: localConfigured,
             local_error: localError,
-            capabilities: inventorySync?.lastCapabilities ?? [],
+            capabilities: activeInventorySync?.lastCapabilities ?? [],
             reconciliation: {
               inventory_devices: diag.summary.devices.total,
               integration_devices: integrationDevices,
@@ -2202,32 +2900,40 @@ export function createRequestHandler({
           },
           meta: buildMeta(
             localConfigured ? "unifi_local_controller" : "not_collected",
-            diag.sync_runs[0]?.started_at_utc ?? null
+            diag.sync_runs[0]?.started_at_utc ?? null,
+            { controller_id: controllerId }
           ),
         });
       }
 
       if (pathname === "/api/v1/inventory/sync" && req.method === "POST") {
-        if (!inventorySync) {
-          return sendJson(res, 503, { error: "InventorySyncManager not initialized" });
+        if (!activeInventorySync) {
+          return sendJson(res, 503, { error: `InventorySyncManager not initialized for ${controllerId}` });
         }
-        const resSync = await inventorySync.syncOnce();
-        responseCache.invalidatePrefix("inventory:");
-        return sendJson(res, 200, { data: resSync, meta: buildMeta("unifi_local_controller", new Date().toISOString()) });
+        const resSync = await activeInventorySync.syncOnce();
+        responseCache.invalidateMatching(`ctrl=${controllerId}`);
+        return sendJson(res, 200, {
+          data: resSync,
+          meta: buildMeta("unifi_local_controller", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
+        });
       }
 
       if (pathname === "/api/v1/inventory/summary") {
         const invSite = url.searchParams.get("site") || "all";
         return await sendCached(req, res, {
-          key: `inventory:summary:${invSite}`,
+          key: `inventory:summary:ctrl=${controllerId}:${invSite}`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
           compute: () => {
             const dbT0 = performance.now();
-            const summary = store.queryInventorySummary(invSite);
+            const summary = store.queryInventorySummary(invSite, controllerId);
             timing.addDb(performance.now() - dbT0);
             return {
               data: summary,
-              meta: buildMeta(summary.devices.total > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+              meta: buildMeta(summary.devices.total > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             };
           },
         });
@@ -2235,11 +2941,12 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/inventory/devices") {
         return await sendCached(req, res, {
-          key: `inventory:devices:${url.searchParams.toString()}`,
+          key: `inventory:devices:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
           compute: () => {
             const dbT0 = performance.now();
             const devices = store.queryInventoryDevices({
+              controllerId,
               siteId: url.searchParams.get("site") || "all",
               role: url.searchParams.get("role") || undefined,
               online: url.searchParams.get("online") || undefined,
@@ -2248,7 +2955,9 @@ export function createRequestHandler({
             timing.addDb(performance.now() - dbT0);
             return {
               data: devices,
-              meta: buildMeta(devices.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+              meta: buildMeta(devices.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             };
           },
         });
@@ -2256,52 +2965,61 @@ export function createRequestHandler({
 
       if (pathname.startsWith("/api/v1/inventory/devices/")) {
         const deviceId = decodeURIComponent(pathname.slice("/api/v1/inventory/devices/".length));
-        const detail = store.queryInventoryDeviceDetail(deviceId);
+        const detail = store.queryInventoryDeviceDetail(deviceId, controllerId);
         if (!detail) {
           return sendJson(res, 404, { error: `Device ${deviceId} not found in inventory` });
         }
         return sendJson(res, 200, {
           data: detail,
-          meta: buildMeta("unifi_local_controller", detail.device.updated_at_utc),
+          meta: buildMeta("unifi_local_controller", detail.device.updated_at_utc, {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/inventory/networks") {
         const invSite = url.searchParams.get("site") || "all";
-        const nets = store.queryInventoryNetworks(invSite);
+        const nets = store.queryInventoryNetworks(invSite, controllerId);
         return sendJson(res, 200, {
           data: nets,
-          meta: buildMeta(nets.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+          meta: buildMeta(nets.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/inventory/vlans") {
         const invSite = url.searchParams.get("site") || "all";
-        const vlans = store.queryInventoryVlans(invSite);
+        const vlans = store.queryInventoryVlans(invSite, controllerId);
         return sendJson(res, 200, {
           data: vlans,
-          meta: buildMeta(vlans.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+          meta: buildMeta(vlans.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/inventory/topology") {
         const invSite = url.searchParams.get("site") || "all";
-        const topo = store.queryInventoryTopology(invSite);
+        const topo = store.queryInventoryTopology(invSite, controllerId);
         return sendJson(res, 200, {
           data: topo,
-          meta: buildMeta(topo.nodes.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+          meta: buildMeta(topo.nodes.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/inventory/clients") {
         return await sendCached(req, res, {
-          key: `inventory:clients:${url.searchParams.toString()}`,
+          key: `inventory:clients:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
           compute: () => {
             const dbT0 = performance.now();
             const limitRaw = url.searchParams.get("limit");
             const offsetRaw = url.searchParams.get("offset");
             const clients = store.queryInventoryClients({
+              controllerId,
               siteId: url.searchParams.get("site") || "all",
               vlan: url.searchParams.get("vlan") || undefined,
               apMac: url.searchParams.get("ap_mac") || undefined,
@@ -2312,7 +3030,9 @@ export function createRequestHandler({
             timing.addDb(performance.now() - dbT0);
             return {
               data: clients,
-              meta: buildMeta(clients.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+              meta: buildMeta(clients.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             };
           },
         });
@@ -2320,18 +3040,22 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/inventory/ports") {
         const ports = store.queryInventoryPorts({
+          controllerId,
           siteId: url.searchParams.get("site") || "all",
           deviceId: url.searchParams.get("device_id") || undefined,
         });
         return sendJson(res, 200, {
           data: ports,
-          meta: buildMeta(ports.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString()),
+          meta: buildMeta(ports.length > 0 ? "unifi_local_controller" : "not_collected", new Date().toISOString(), {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname === "/api/v1/inventory/changes") {
         const limitRaw = Number(url.searchParams.get("limit") || "100");
         const changes = store.queryInventoryChanges({
+          controllerId,
           entityType: url.searchParams.get("entity_type") || undefined,
           changeType: url.searchParams.get("change_type") || undefined,
           from: url.searchParams.get("from") || undefined,
@@ -2340,16 +3064,20 @@ export function createRequestHandler({
         });
         return sendJson(res, 200, {
           data: changes,
-          meta: buildMeta("unifi_local_controller", changes[0]?.observed_at_utc ?? null),
+          meta: buildMeta("unifi_local_controller", changes[0]?.observed_at_utc ?? null, {
+            controller_id: controllerId,
+          }),
         });
       }
 
       if (pathname.startsWith("/api/v1/inventory/lifecycle/")) {
         const deviceId = decodeURIComponent(pathname.slice("/api/v1/inventory/lifecycle/".length));
-        const timeline = store.queryDeviceLifecycle(deviceId);
+        const timeline = store.queryDeviceLifecycle(deviceId, controllerId);
         return sendJson(res, 200, {
           data: timeline,
-          meta: buildMeta("unifi_local_controller", timeline[0]?.time ?? null),
+          meta: buildMeta("unifi_local_controller", timeline[0]?.time ?? null, {
+            controller_id: controllerId,
+          }),
         });
       }
 
@@ -2359,16 +3087,18 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/networks/sites") {
         return await sendCached(req, res, {
-          key: `live:sites:${forceFresh ? "fresh" : "snap"}`,
+          key: `live:sites:ctrl=${controllerId}:${forceFresh ? "fresh" : "snap"}`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
           compute: async () => {
-            if (!forceFresh && collector?.latestSites?.sites?.length > 0) {
+            if (!forceFresh && activeCollector?.latestSites?.sites?.length > 0) {
               return {
-                data: collector.latestSites.sites,
-                meta: buildMeta("unifi_integration_v1", collector.latestSites.observedAt),
+                data: activeCollector.latestSites.sites,
+                meta: buildMeta("unifi_integration_v1", activeCollector.latestSites.observedAt, {
+                  controller_id: controllerId,
+                }),
               };
             }
-            const stored = store.queryStoredSites();
+            const stored = store.queryStoredSites(controllerId);
             if (!forceFresh && stored.length > 0) {
               return {
                 data: stored.map((s) => ({
@@ -2376,71 +3106,82 @@ export function createRequestHandler({
                   name: s.name,
                   description: null,
                 })),
-                meta: buildMeta("unifi_integration_v1", stored[0].last_seen_at),
+                meta: buildMeta("unifi_integration_v1", stored[0].last_seen_at, {
+                  controller_id: controllerId,
+                }),
               };
             }
-            const { client } = getClient();
+            const { client } = getActiveClient(controllerId);
             const uniT0 = performance.now();
             const rawSites = await client.getSites();
             timing.addUnifi(performance.now() - uniT0);
             return {
               data: normalizeSites(rawSites),
-              meta: buildMeta("unifi_integration_v1", new Date().toISOString()),
+              meta: buildMeta("unifi_integration_v1", new Date().toISOString(), {
+                controller_id: controllerId,
+              }),
             };
           },
         });
       }
 
       if (!forceFresh) {
-        const snap = resolveSnapshotForSite(requestedSite);
+        const snap = resolveSnapshotForSite(requestedSite, controllerId);
         if (snap) {
           if (pathname === "/api/v1/devices") {
             return await sendCached(req, res, {
-              key: `live:devices:${snap.siteId}:${snap.observedAt}`,
+              key: `live:devices:ctrl=${controllerId}:${snap.siteId}:${snap.observedAt}`,
               ttlMs: CACHE_TTL_POLICY_MS.live,
               compute: () => ({
                 data: snap.devices.map(stripInternalDeviceFields),
-                meta: buildMeta("unifi_integration_v1", snap.observedAt),
+                meta: buildMeta("unifi_integration_v1", snap.observedAt, {
+                  controller_id: controllerId,
+                }),
               }),
             });
           }
           if (pathname === "/api/v1/clients") {
             return await sendCached(req, res, {
-              key: `live:clients:${snap.siteId}:${snap.observedAt}`,
+              key: `live:clients:ctrl=${controllerId}:${snap.siteId}:${snap.observedAt}`,
               ttlMs: CACHE_TTL_POLICY_MS.live,
               compute: () => ({
                 data: snap.clients.map(stripInternalClientFields),
-                meta: buildMeta("unifi_integration_v1", snap.observedAt),
+                meta: buildMeta("unifi_integration_v1", snap.observedAt, {
+                  controller_id: controllerId,
+                }),
               }),
             });
           }
           if (pathname === "/api/v1/networks") {
             return await sendCached(req, res, {
-              key: `live:networks:${snap.siteId}:${snap.observedAt}`,
+              key: `live:networks:ctrl=${controllerId}:${snap.siteId}:${snap.observedAt}`,
               ttlMs: CACHE_TTL_POLICY_MS.inventory,
               compute: () => ({
                 data: snap.networks,
                 meta: buildMeta(
                   snap.networksSupported ? "unifi_integration_v1" : "not_collected",
-                  snap.observedAt
+                  snap.observedAt,
+                  { controller_id: controllerId }
                 ),
               }),
             });
           }
           if (pathname === "/api/v1/overview") {
             return await sendCached(req, res, {
-              key: `live:overview:${snap.siteId}:${snap.observedAt}`,
+              key: `live:overview:ctrl=${controllerId}:${snap.siteId}:${snap.observedAt}`,
               ttlMs: CACHE_TTL_POLICY_MS.live,
               compute: () => ({
                 data: snap.overview,
-                meta: buildMeta("unifi_integration_v1", snap.observedAt),
+                meta: buildMeta("unifi_integration_v1", snap.observedAt, {
+                  controller_id: controllerId,
+                }),
               }),
             });
           }
         }
       }
 
-      const { client, host, verifyTls } = getClient();
+      const { client, host, verifyTls } = getActiveClient(controllerId);
       const uniSiteT0 = performance.now();
       const { siteId, sites, sitesMeta } = await resolveSite(client, requestedSite);
       timing.addUnifi(performance.now() - uniSiteT0);
@@ -2462,7 +3203,7 @@ export function createRequestHandler({
           devicesMeta.uniqueItems
         );
         const observedAt = new Date().toISOString();
-        const collectionState = recordCollectionSuccess(siteId, observedAt);
+        const collectionState = recordCollectionSuccess(siteId, observedAt, controllerId);
         const report = buildValidationReport({
           siteId,
           sitesMeta,
@@ -2474,8 +3215,8 @@ export function createRequestHandler({
           collectionState,
         });
         return sendJson(res, 200, {
-          data: report,
-          meta: buildMeta("unifi_integration_v1", observedAt),
+          data: { ...report, controller_id: controllerId },
+          meta: buildMeta("unifi_integration_v1", observedAt, { controller_id: controllerId }),
         });
       }
 
@@ -2486,8 +3227,9 @@ export function createRequestHandler({
           client.getNetworksOptional(siteId),
         ]);
         const observedAt = new Date().toISOString();
-        recordCollectionSuccess(siteId, observedAt);
+        recordCollectionSuccess(siteId, observedAt, controllerId);
         return sendJson(res, 200, {
+          controller_id: controllerId,
           connected: true,
           host,
           verify_tls: verifyTls,
@@ -2516,7 +3258,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/devices") {
         return await sendCached(req, res, {
-          key: `live:devices:${siteId}:fallback`,
+          key: `live:devices:ctrl=${controllerId}:${siteId}:fallback`,
           ttlMs: CACHE_TTL_POLICY_MS.live,
           compute: async () => {
             const uniT0 = performance.now();
@@ -2526,10 +3268,10 @@ export function createRequestHandler({
             ]);
             timing.addUnifi(performance.now() - uniT0);
             const observedAt = new Date().toISOString();
-            recordCollectionSuccess(siteId, observedAt);
+            recordCollectionSuccess(siteId, observedAt, controllerId);
             return {
               data: normalizeDevices(rawDevices, siteId, rawClients).map(stripInternalDeviceFields),
-              meta: buildMeta("unifi_integration_v1", observedAt),
+              meta: buildMeta("unifi_integration_v1", observedAt, { controller_id: controllerId }),
             };
           },
         });
@@ -2537,7 +3279,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/clients") {
         return await sendCached(req, res, {
-          key: `live:clients:${siteId}:fallback`,
+          key: `live:clients:ctrl=${controllerId}:${siteId}:fallback`,
           ttlMs: CACHE_TTL_POLICY_MS.live,
           compute: async () => {
             const uniT0 = performance.now();
@@ -2547,10 +3289,10 @@ export function createRequestHandler({
             ]);
             timing.addUnifi(performance.now() - uniT0);
             const observedAt = new Date().toISOString();
-            recordCollectionSuccess(siteId, observedAt);
+            recordCollectionSuccess(siteId, observedAt, controllerId);
             return {
               data: normalizeClients(rawClients, siteId, rawDevices).map(stripInternalClientFields),
-              meta: buildMeta("unifi_integration_v1", observedAt),
+              meta: buildMeta("unifi_integration_v1", observedAt, { controller_id: controllerId }),
             };
           },
         });
@@ -2558,19 +3300,20 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/networks") {
         return await sendCached(req, res, {
-          key: `live:networks:${siteId}:fallback`,
+          key: `live:networks:ctrl=${controllerId}:${siteId}:fallback`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
           compute: async () => {
             const uniT0 = performance.now();
             const networksMeta = await client.getNetworksOptional(siteId);
             timing.addUnifi(performance.now() - uniT0);
             const observedAt = new Date().toISOString();
-            recordCollectionSuccess(siteId, observedAt);
+            recordCollectionSuccess(siteId, observedAt, controllerId);
             return {
               data: normalizeVlans(networksMeta.uniqueItems, siteId),
               meta: buildMeta(
                 networksMeta.supported ? "unifi_integration_v1" : "not_collected",
-                observedAt
+                observedAt,
+                { controller_id: controllerId }
               ),
             };
           },
@@ -2579,7 +3322,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/overview") {
         return await sendCached(req, res, {
-          key: `live:overview:${siteId}:fallback`,
+          key: `live:overview:ctrl=${controllerId}:${siteId}:fallback`,
           ttlMs: CACHE_TTL_POLICY_MS.live,
           compute: async () => {
             const uniT0 = performance.now();
@@ -2592,7 +3335,7 @@ export function createRequestHandler({
             const devices = normalizeDevices(rawDevices, siteId, rawClients);
             const clients = normalizeClients(rawClients, siteId, rawDevices);
             const observedAt = new Date().toISOString();
-            recordCollectionSuccess(siteId, observedAt);
+            recordCollectionSuccess(siteId, observedAt, controllerId);
             const overview = buildOverviewFromIntegration({
               clients,
               devices,
@@ -2601,7 +3344,7 @@ export function createRequestHandler({
             });
             return {
               data: overview,
-              meta: buildMeta("unifi_integration_v1", observedAt),
+              meta: buildMeta("unifi_integration_v1", observedAt, { controller_id: controllerId }),
             };
           },
         });
@@ -2609,7 +3352,7 @@ export function createRequestHandler({
 
       return sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` });
     } catch (err) {
-      recordCollectionError(requestedSite, err);
+      recordCollectionError(requestedSite, err, activeControllerId);
       const status = err.statusCode || 502;
       return sendJson(res, status, {
         error: err.message || "Failed to query UniFi Integration API",
@@ -2624,53 +3367,32 @@ const isEntryPoint =
 if (isEntryPoint) {
   const dbPath =
     process.env.HISTORY_DB_PATH || path.resolve(process.cwd(), "data", "unifi_history.db");
+  const env = loadRootEnv(ENV_PATH);
   const store = new HistoryStore(dbPath);
+  const bootstrapSummary = store.bootstrapManagedDevices(env);
   const responseCache = new ResponseCache();
   const perfTracker = new PerformanceTracker({ enableLoopMonitor: true });
-  const collector = new ScheduledCollector({
-    getClient: () => getClientFromEnv(),
-    store,
-    intervals: {
-      wanSec: Number(process.env.COLLECT_WAN_INTERVAL_SEC || 15),
-      metricsSec: Number(process.env.COLLECT_METRICS_INTERVAL_SEC || 30),
-      inventorySec: Number(process.env.COLLECT_INVENTORY_INTERVAL_SEC || 300),
-    },
-    onSnapshotUpdated: () => {
-      responseCache.invalidatePrefix("live:");
-    },
-  });
-  const inventorySync = new InventorySyncManager({
-    getLocalClient: () => getLocalClientFromEnv(),
-    store,
-    intervalSec: Number(process.env.COLLECT_INVENTORY_SYNC_SEC || 300),
-  });
-  const env = loadRootEnv(ENV_PATH);
-  const dnsIngestor = new DnsResolverIngestor({
-    store,
-    resolverUrl: env.DNS_RESOLVER_URL || env.ADGUARD_URL || "",
-    resolverType: env.DNS_RESOLVER_TYPE || (env.ADGUARD_URL ? "adguard" : "generic"),
-    username: env.DNS_RESOLVER_USER || env.ADGUARD_USER || "",
-    password: env.DNS_RESOLVER_PASS || env.ADGUARD_PASS || "",
-    token: env.DNS_RESOLVER_TOKEN || "",
-    siteId: env.UNIFI_LOCAL_SITE || "default",
-    intervalSec: Number(env.DNS_POLL_INTERVAL_SEC || 60),
-  });
   const overviewTopUsage = new OverviewTopUsageService(store);
-  const flowSync = new FlowSyncManager({
-    getLocalClient: () => getLocalClientFromEnv(),
+
+  const orchestrator = new MultiDeviceOrchestrator({
     store,
-    intervalSec: Number(process.env.COLLECT_FLOW_SYNC_SEC || 60),
-    retentionDays: Number(process.env.FLOW_RETENTION_DAYS || 7),
-    maxRows: Number(process.env.FLOW_MAX_ROWS || 250000),
-    onSynced: () => {
-      overviewTopUsage.invalidateCache();
-      responseCache.invalidatePrefix("topUsage:");
-      responseCache.invalidatePrefix("traffic:");
-      responseCache.invalidatePrefix("dashboard:");
-      responseCache.invalidatePrefix("websites:");
-      responseCache.invalidatePrefix("unknown:");
-    },
+    responseCache,
+    env,
+    wanIntervalSec: Number(process.env.COLLECT_WAN_INTERVAL_SEC || 15),
+    metricsIntervalSec: Number(process.env.COLLECT_METRICS_INTERVAL_SEC || 30),
+    inventoryIntervalSec: Number(process.env.COLLECT_INVENTORY_SYNC_SEC || 300),
+    flowIntervalSec: Number(process.env.COLLECT_FLOW_SYNC_SEC || 60),
+    flowRetentionDays: Number(process.env.FLOW_RETENTION_DAYS || 7),
+    flowMaxRows: Number(process.env.FLOW_MAX_ROWS || 250000),
   });
+
+  // Ensure OverviewTopUsageService cache invalidates on each controller's flow sync
+  const origInvalidateControllerCache = orchestrator.invalidateControllerCache.bind(orchestrator);
+  orchestrator.invalidateControllerCache = (controllerId) => {
+    overviewTopUsage.invalidateCache(controllerId);
+    origInvalidateControllerCache(controllerId);
+  };
+
   const packetCapture = new PacketCaptureManager({
     store,
     captureDir: process.env.CAPTURE_DIR || path.resolve(process.cwd(), "data", "captures"),
@@ -2681,24 +3403,27 @@ if (isEntryPoint) {
 
   const handler = createRequestHandler({
     store,
-    collector,
-    inventorySync,
-    flowSync,
+    orchestrator,
     packetCapture,
-    dnsIngestor,
     overviewTopUsage,
     responseCache,
     perfTracker,
+    getDisplayConfig: () => readDisplayExposureConfig(loadRootEnv(ENV_PATH)),
+    allowPrivateControllerTests: true,
   });
   const server = http.createServer(handler);
 
   let backfillTimer = null;
   const runBackfillStep = () => {
     try {
-      const resBackfill = store.syncDomainVisibility({ maxFlows: 20000 });
-      responseCache.invalidatePrefix("websites:");
-      responseCache.invalidatePrefix("unknown:");
-      if (resBackfill.processedFlows >= 20000) {
+      const devices = store.registry.listDevices({ includeDisabled: false });
+      let morePending = false;
+      for (const dev of devices) {
+        const resBackfill = store.syncDomainVisibility({ maxFlows: 20000, controllerId: dev.id });
+        responseCache.invalidateMatching(`ctrl=${dev.id}`);
+        if (resBackfill.processedFlows >= 20000) morePending = true;
+      }
+      if (morePending) {
         backfillTimer = setTimeout(runBackfillStep, 750);
       }
     } catch {
@@ -2707,21 +3432,21 @@ if (isEntryPoint) {
   };
 
   server.listen(PORT, HOST, () => {
-    console.log(`UniFi Network Monitor backend (Phase 11) listening on http://${HOST}:${PORT}`);
+    const registeredCount = store.registry.listDevices({ includeDisabled: true }).length;
+    console.log(
+      `UniFi Network Monitor backend (Phase 12) listening on http://${HOST}:${PORT} (${registeredCount} managed controller(s))`
+    );
+    if (bootstrapSummary?.imported?.length > 0) {
+      console.log(`Bootstrapped controllers from .env: ${bootstrapSummary.imported.join(", ")}`);
+    }
     console.log(`Historical SQLite DB: ${dbPath}`);
-    collector.start();
-    inventorySync.start();
-    flowSync.start();
-    dnsIngestor.start();
+    orchestrator.start();
     backfillTimer = setTimeout(runBackfillStep, 1200);
   });
 
   const shutdown = () => {
     if (backfillTimer) clearTimeout(backfillTimer);
-    collector.stop();
-    inventorySync.stop();
-    flowSync.stop();
-    dnsIngestor.stop();
+    orchestrator.stop();
     perfTracker.close();
     server.close(() => {
       store.close();

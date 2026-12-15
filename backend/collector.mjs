@@ -36,6 +36,7 @@ export async function retryWithBackoff(
 
 export class ScheduledCollector {
   constructor({
+    controllerId = "ctrl-primary",
     getClient,
     store,
     intervals = {},
@@ -43,10 +44,13 @@ export class ScheduledCollector {
     baseDelayMs = 400,
     now = () => new Date(),
     onSnapshotUpdated = null,
+    onStatus = null,
   }) {
+    this.controllerId = controllerId;
     this.getClient = getClient;
     this.store = store;
     this.onSnapshotUpdated = onSnapshotUpdated;
+    this.onStatus = onStatus;
     this.latestSites = null;
     this.latestSnapshots = new Map();
     this.intervals = {
@@ -153,7 +157,8 @@ export class ScheduledCollector {
           name: sites[idx].name,
           internalReference: s.internalReference,
         })),
-        observedAt
+        observedAt,
+        this.controllerId
       );
 
       for (const site of sites) {
@@ -189,10 +194,10 @@ export class ScheduledCollector {
         );
         const normNetworks = normalizeVlans(networksMeta.uniqueItems, site.id);
 
-        this.store.upsertDevices(normDevices, site.id, observedAt);
-        this.store.upsertClients(normClients, site.id, observedAt);
+        this.store.upsertDevices(normDevices, site.id, observedAt, this.controllerId);
+        this.store.upsertClients(normClients, site.id, observedAt, this.controllerId);
         if (networksMeta.supported) {
-          this.store.upsertNetworks(normNetworks, site.id, observedAt);
+          this.store.upsertNetworks(normNetworks, site.id, observedAt, this.controllerId);
         }
 
         const overview = buildOverviewFromIntegration({
@@ -270,8 +275,8 @@ export class ScheduledCollector {
             })),
         ];
 
-        const dStats = this.store.insertDeviceMetrics(deviceMetricRows, ctx.runId);
-        const wStats = this.store.insertWanMetrics(wanRows, ctx.runId);
+        const dStats = this.store.insertDeviceMetrics(deviceMetricRows, ctx.runId, this.controllerId);
+        const wStats = this.store.insertWanMetrics(wanRows, ctx.runId, this.controllerId);
         const existingSnap = this.latestSnapshots.get(site.id);
         if (existingSnap && wanRows.length > 0) {
           const totalRxBps = wanRows.reduce((s, w) => s + Number(w.rx_bytes_per_second ?? 0), 0);
@@ -288,17 +293,19 @@ export class ScheduledCollector {
           });
           this.onSnapshotUpdated?.(site.id);
         }
-        const cStats = this.store.insertClientSnapshots(clientSnapRows, ctx.runId);
+        const cStats = this.store.insertClientSnapshots(clientSnapRows, ctx.runId, this.controllerId);
         const tStats = this.store.recordDeviceStatusTransitions(
           normDevices,
           site.id,
           observedAt,
-          ctx.runId
+          ctx.runId,
+          this.controllerId
         );
 
         // Phase 4: store per-device uplink traffic rates, WAN interfaces, and client byte snapshots (when exposed)
         const trafficRunId = this.store.startTrafficCollectionRun({
           siteId: site.id,
+          controllerId: this.controllerId,
           startTime: observedAt,
         });
         let trafficCollected = 0;
@@ -322,7 +329,7 @@ export class ScheduledCollector {
           }));
 
         if (uplinkRows.length > 0) {
-          const uStats = this.store.insertDeviceUplinkMetrics(uplinkRows, ctx.runId);
+          const uStats = this.store.insertDeviceUplinkMetrics(uplinkRows, ctx.runId, this.controllerId);
           trafficCollected += uStats.inserted;
           ctx.inserted += uStats.inserted;
           ctx.skipped += uStats.skipped;
@@ -331,7 +338,7 @@ export class ScheduledCollector {
         if (typeof client.getWansOptional === "function") {
           const wansRes = await client.getWansOptional(site.id);
           if (wansRes.supported && wansRes.uniqueItems.length > 0) {
-            this.store.upsertWanInterfaces(wansRes.uniqueItems, site.id, observedAt);
+            this.store.upsertWanInterfaces(wansRes.uniqueItems, site.id, observedAt, this.controllerId);
           }
         }
 
@@ -344,6 +351,7 @@ export class ScheduledCollector {
               rxBytes: c._raw_rx_bytes,
               txBytes: c._raw_tx_bytes,
               collectionRunId: ctx.runId,
+              controllerId: this.controllerId,
             });
             trafficCollected += snap.inserted;
             if (snap.counterReset) trafficResets += 1;
@@ -399,7 +407,7 @@ export class ScheduledCollector {
             consecutive_failures: 0,
           },
         });
-        this.store.insertValidationHistory(site.id, validationReport, ctx.runId);
+        this.store.insertValidationHistory(site.id, validationReport, ctx.runId, this.controllerId);
 
         ctx.received +=
           devicesMeta.items.length + clientsMeta.items.length + networksMeta.items.length;
@@ -447,7 +455,7 @@ export class ScheduledCollector {
         );
 
         const normGateways = normalizeDevices(enrichedGateways, site.id);
-        this.store.upsertDevices(normGateways, site.id, observedAt);
+        this.store.upsertDevices(normGateways, site.id, observedAt, this.controllerId);
 
         const wanRows = normGateways
           .filter(
@@ -464,7 +472,7 @@ export class ScheduledCollector {
             source: "unifi_integration_v1",
           }));
 
-        const wStats = this.store.insertWanMetrics(wanRows, ctx.runId);
+        const wStats = this.store.insertWanMetrics(wanRows, ctx.runId, this.controllerId);
         const existingSnap = this.latestSnapshots.get(site.id);
         if (existingSnap && wanRows.length > 0) {
           const totalRxBps = wanRows.reduce((s, w) => s + Number(w.rx_bytes_per_second ?? 0), 0);
@@ -510,7 +518,7 @@ export class ScheduledCollector {
         ctx.retries += netRes.retries;
         if (netRes.value.supported) {
           const normNetworks = normalizeVlans(netRes.value.uniqueItems, site.id);
-          this.store.upsertNetworks(normNetworks, site.id, observedAt);
+          this.store.upsertNetworks(normNetworks, site.id, observedAt, this.controllerId);
           ctx.received += netRes.value.items.length;
           ctx.normalized += normNetworks.length;
         }
@@ -523,7 +531,7 @@ export class ScheduledCollector {
   async _executeRun(jobName, work) {
     const startMs = Date.now();
     const startedAt = this.now().toISOString();
-    const runId = this.store.startCollectionRun({ jobName, startedAt });
+    const runId = this.store.startCollectionRun({ jobName, controllerId: this.controllerId, startedAt });
     this.stats.last_attempt_at = startedAt;
     this.stats.total_runs += 1;
 
@@ -563,6 +571,7 @@ export class ScheduledCollector {
       this.stats.total_inserted += ctx.inserted;
       this.stats.total_skipped += ctx.skipped;
       this.stats.last_resource_status = ctx.resourceStatus;
+      this.onStatus?.({ ok: true, latencyMs: durationMs, observedAt });
       return { runId, status, ...ctx };
     } catch (err) {
       const durationMs = Math.max(0, Date.now() - startMs);
@@ -587,6 +596,7 @@ export class ScheduledCollector {
       this.stats.last_duration_ms = durationMs;
       this.stats.consecutive_failures += 1;
       this.stats.total_retries += retries;
+      this.onStatus?.({ ok: false, latencyMs: durationMs, error: err });
       return { runId, status: "failed", error: errMsg };
     }
   }

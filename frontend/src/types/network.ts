@@ -1314,8 +1314,17 @@ export interface OverviewTopUsageUserDetailResponse {
 }
 
 export interface AdminOverviewResponse {
+  controller_id?: string | null;
   db_size_bytes: number | null;
   capture_storage_bytes: number;
+  managed_devices_count?: number;
+  managed_devices_enabled?: number;
+  managed_devices_health?: Array<ManagedDevice & {
+    runtime_active?: boolean;
+    collector?: Record<string, unknown> | null;
+    inventory?: Record<string, unknown> | null;
+    flows?: Record<string, unknown> | null;
+  }> | null;
   table_counts: Record<string, number>;
   collectors: Array<{
     id: string;
@@ -1647,4 +1656,67 @@ export interface PromoteDomainRuleResponse {
   reclassified_flows: number;
   precedence_note: string;
   conflict_warning: { type: string; existing_rule: Record<string, unknown> } | null;
+}
+
+export type ManagedDeviceStatus =
+  | "healthy"
+  | "degraded"
+  | "unreachable"
+  | "auth_failed"
+  | "disabled"
+  | "unknown";
+
+export interface ManagedDevice {
+  id: string;
+  name: string;
+  description: string | null;
+  base_url: string;
+  api_type: string;
+  site_id: string;
+  local_base_url: string | null;
+  local_user: string | null;
+  verify_tls: string;
+  cert_fingerprint: string | null;
+  has_api_key: boolean;
+  has_local_credentials: boolean;
+  enabled: boolean;
+  is_default: boolean;
+  connection_status: ManagedDeviceStatus;
+  last_successful_connection_at: string | null;
+  last_tested_at: string | null;
+  last_latency_ms: number | null;
+  last_error_at: string | null;
+  last_error_summary: string | null;
+  last_error_category: string | null;
+  deleted_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ManagedDeviceConnectionTestResult {
+  ok: boolean;
+  status: ManagedDeviceStatus;
+  latency_ms: number;
+  sites_detected: number;
+  tested_at: string;
+  error_category: string | null;
+  error_summary: string | null;
+}
+
+export interface ManagedDeviceAuditRow {
+  audit_id: number;
+  controller_id: string;
+  actor: string;
+  action: string;
+  summary: string;
+  before_json: string | null;
+  after_json: string | null;
+  created_at_utc: string;
+}
+
+export interface ManagedDeviceSyncResult {
+  controller_id: string;
+  ok: boolean;
+  duration_ms: number;
+  errors: string[];
 }

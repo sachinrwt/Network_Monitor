@@ -11,19 +11,21 @@ import { formatTimestamp } from "@/lib/formatters";
 import type { AlertItem } from "@/types/network";
 
 export function AlertsPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const { user, can } = useAuth();
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
   const alertsQuery = useQuery({
-    queryKey: ["alerts"],
+    queryKey: ["alerts", managedDeviceId],
     queryFn: () => apiClient.getAlerts(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 15_000,
   });
 
   const rulesQuery = useQuery({
-    queryKey: ["alert-rules"],
+    queryKey: ["alert-rules", managedDeviceId],
     queryFn: () => apiClient.getAlertRules(),
+    enabled: Boolean(managedDeviceId),
   });
 
   const canManage = can("manage_alerts") || can("manage_users");

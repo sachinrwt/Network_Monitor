@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { CredentialCipher } from "../credentials.mjs";
+import { DeviceRegistryService } from "../device_registry.mjs";
 import { buildTopologyGraph } from "../inventory.mjs";
 import {
   backfillMissingRollupHours,
@@ -124,7 +126,10 @@ function parseIntervalSeconds(raw) {
 }
 
 export class HistoryStore {
-  constructor(dbPath = path.resolve(process.cwd(), "data", "unifi_history.db")) {
+  constructor(
+    dbPath = path.resolve(process.cwd(), "data", "unifi_history.db"),
+    { secretKey = process.env.UNIFI_SECRET_KEY || process.env.CREDENTIAL_ENCRYPTION_KEY || "", strictSecretKey = false, urlPolicyOpts = {} } = {}
+  ) {
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -136,7 +141,16 @@ export class HistoryStore {
     this.db.exec("PRAGMA synchronous = NORMAL;");
     this.db.exec("PRAGMA cache_size = -64000;");
     this.db.exec("PRAGMA temp_store = MEMORY;");
+    this.cipher = new CredentialCipher({
+      secretKey,
+      keyFilePath: dbPath !== ":memory:" ? path.join(path.dirname(dbPath), ".unifi_master_key") : null,
+      strict: strictSecretKey,
+    });
     this.migrate();
+    this.registry = new DeviceRegistryService(this, {
+      cipher: this.cipher,
+      urlPolicyOpts,
+    });
   }
 
   migrate() {
@@ -150,14 +164,36 @@ export class HistoryStore {
       "007_custom_app_rules.sql",
       "008_phase10_1_rollups_and_indexes.sql",
       "009_phase11_domain_visibility.sql",
+      "010_phase12_multi_device.sql",
     ];
+
+    const hasMigTable = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
+      .get();
+    const appliedVersions = hasMigTable
+      ? new Set(this.db.prepare("SELECT version FROM schema_migrations").all().map((r) => r.version))
+      : new Set();
+
     for (const fileName of migrations) {
+      const version = fileName.replace(".sql", "");
+      if (appliedVersions.has(version)) continue;
+
       const migrationFile = path.join(MIGRATIONS_DIR, fileName);
       const sql = fs.readFileSync(migrationFile, "utf8");
-      this.db.exec(sql);
+      if (version === "010_phase12_multi_device") {
+        this.db.exec("PRAGMA foreign_keys = OFF;");
+        try {
+          this.db.exec(sql);
+        } finally {
+          this.db.exec("PRAGMA foreign_keys = ON;");
+        }
+      } else {
+        this.db.exec(sql);
+      }
       this.db
         .prepare("INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-        .run(fileName.replace(".sql", ""), new Date().toISOString());
+        .run(version, new Date().toISOString());
+      appliedVersions.add(version);
     }
     this.seedDefaultAlertRules();
     this.seedDefaultCustomAppRules();
@@ -165,15 +201,20 @@ export class HistoryStore {
     backfillMissingRollupHours(this.db);
   }
 
-  seedDefaultCustomAppRules() {
+  bootstrapManagedDevices(env = {}) {
+    return this.registry.bootstrapFromEnv(env);
+  }
+
+  seedDefaultCustomAppRules(controllerId = "ctrl-primary") {
     const nowIso = new Date().toISOString();
     this.db
       .prepare(
         `INSERT OR IGNORE INTO custom_application_rules
-           (domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
-         VALUES (?, ?, ?, ?, ?, 1, ?)`
+           (controller_id, domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
       )
       .run(
+        controllerId,
         "sceh.eyesmartemr.in",
         9001,
         "EyeSmart EMR (sceh.eyesmartemr.in)",
@@ -183,13 +224,20 @@ export class HistoryStore {
       );
   }
 
-  queryCustomAppRules() {
+  queryCustomAppRules(controllerId = "ctrl-primary") {
     return this.db
-      .prepare("SELECT * FROM custom_application_rules ORDER BY app_id ASC")
-      .all();
+      .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? ORDER BY app_id ASC")
+      .all(controllerId);
   }
 
-  upsertCustomAppRule({ domainPattern, appName, categoryName = "Custom Applications", actor = "operator", reason = "Manual rule upsert" }) {
+  upsertCustomAppRule({
+    domainPattern,
+    appName,
+    categoryName = "Custom Applications",
+    controllerId = "ctrl-primary",
+    actor = "operator",
+    reason = "Manual rule upsert",
+  }) {
     const cleanDomain = normalizeDomain(domainPattern)?.replace(/^\*\./, "") ?? "";
     if (!cleanDomain) {
       const err = new Error("Valid domain pattern is required (e.g. sceh.eyesmartemr.in)");
@@ -200,14 +248,14 @@ export class HistoryStore {
     const cleanCat = String(categoryName || "Custom Applications").trim().slice(0, 64);
 
     const existing = this.db
-      .prepare("SELECT * FROM custom_application_rules WHERE LOWER(domain_pattern) = ?")
-      .get(cleanDomain);
+      .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND LOWER(domain_pattern) = ?")
+      .get(controllerId, cleanDomain);
 
     let appId = existing?.app_id;
     if (!appId) {
       const maxRow = this.db
-        .prepare("SELECT MAX(app_id) AS m FROM custom_application_rules")
-        .get();
+        .prepare("SELECT MAX(app_id) AS m FROM custom_application_rules WHERE controller_id = ?")
+        .get(controllerId);
       appId = Math.max(9001, Number(maxRow?.m ?? 9000) + 1);
     }
 
@@ -215,25 +263,26 @@ export class HistoryStore {
     this.db
       .prepare(
         `INSERT INTO custom_application_rules
-           (domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
-         VALUES (?, ?, ?, 900, ?, 1, ?)
-         ON CONFLICT(domain_pattern) DO UPDATE SET
+           (controller_id, domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
+         VALUES (?, ?, ?, ?, 900, ?, 1, ?)
+         ON CONFLICT(controller_id, domain_pattern) DO UPDATE SET
            app_name = excluded.app_name,
            category_name = excluded.category_name,
            enabled = 1`
       )
-      .run(cleanDomain, appId, cleanApp, cleanCat, nowIso);
+      .run(controllerId, cleanDomain, appId, cleanApp, cleanCat, nowIso);
 
     const afterRule = this.db
-      .prepare("SELECT * FROM custom_application_rules WHERE LOWER(domain_pattern) = ?")
-      .get(cleanDomain);
+      .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND LOWER(domain_pattern) = ?")
+      .get(controllerId, cleanDomain);
     this.db
       .prepare(
         `INSERT INTO rule_audit_log
-           (actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         String(actor || "operator").slice(0, 64),
         existing ? "rule_updated" : "rule_promoted",
         cleanDomain,
@@ -243,24 +292,27 @@ export class HistoryStore {
         nowIso
       );
 
-    const updated = this.backfillDpiNames();
-    rebuildDomainAggregates(this.db, { updatedAtIso: nowIso });
-    return { updated_flows: updated, rules: this.queryCustomAppRules() };
+    const updated = this.backfillDpiNames(controllerId);
+    rebuildDomainAggregates(this.db, { controllerId, updatedAtIso: nowIso });
+    return { updated_flows: updated, rules: this.queryCustomAppRules(controllerId) };
   }
 
-  deleteCustomAppRule(ruleId, { actor = "operator", reason = "Deleted via rules API" } = {}) {
+  deleteCustomAppRule(ruleId, { controllerId = "ctrl-primary", actor = "operator", reason = "Deleted via rules API" } = {}) {
     const rule = this.db
-      .prepare("SELECT * FROM custom_application_rules WHERE rule_id = ?")
-      .get(Number(ruleId));
+      .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND rule_id = ?")
+      .get(controllerId, Number(ruleId));
     if (!rule) return false;
-    this.db.prepare("DELETE FROM custom_application_rules WHERE rule_id = ?").run(Number(ruleId));
+    this.db
+      .prepare("DELETE FROM custom_application_rules WHERE controller_id = ? AND rule_id = ?")
+      .run(controllerId, Number(ruleId));
     this.db
       .prepare(
         `INSERT INTO rule_audit_log
-           (actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
-         VALUES (?, 'rule_deleted', ?, ?, NULL, ?, ?)`
+           (controller_id, actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
+         VALUES (?, ?, 'rule_deleted', ?, ?, NULL, ?, ?)`
       )
       .run(
+        controllerId,
         String(actor || "operator").slice(0, 64),
         rule.domain_pattern,
         JSON.stringify(rule),
@@ -272,23 +324,25 @@ export class HistoryStore {
       .prepare(
         `UPDATE traffic_flows
          SET app_id = 185, app_name = 'SSL/TLS', category_id = 20, category_name = 'Network protocols'
-         WHERE app_id = ? AND category_id = ?`
+         WHERE controller_id = ? AND app_id = ? AND category_id = ?`
       )
-      .run(rule.app_id, rule.category_id);
-    this.backfillDpiNames();
-    rebuildDomainAggregates(this.db);
+      .run(controllerId, rule.app_id, rule.category_id);
+    this.backfillDpiNames(controllerId);
+    rebuildDomainAggregates(this.db, { controllerId });
     return true;
   }
 
-  backfillDpiNames() {
+  backfillDpiNames(controllerId = null) {
     const hasApps = Number(
       this.db.prepare("SELECT COUNT(*) AS c FROM dpi_applications").get().c
     );
-    const customRules = this.db
-      .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-      .all();
+    const customRules = controllerId
+      ? this.db.prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1").all(controllerId)
+      : this.db.prepare("SELECT * FROM custom_application_rules WHERE enabled = 1").all();
     if (hasApps === 0 && customRules.length === 0) return 0;
 
+    const ctrlClause = controllerId ? "controller_id = ? AND " : "";
+    const ctrlArgs = controllerId ? [controllerId] : [];
     let changes = 0;
     this.db.exec("BEGIN IMMEDIATE;");
     try {
@@ -304,7 +358,7 @@ export class HistoryStore {
                  ELSE traffic_flows.app_id
                END
              )
-             WHERE app_id IS NOT NULL
+             WHERE ${ctrlClause}app_id IS NOT NULL
                AND app_id < 9000
                AND EXISTS (
                  SELECT 1 FROM dpi_applications da
@@ -316,7 +370,7 @@ export class HistoryStore {
                  AND da.name != COALESCE(traffic_flows.app_name, '')
                )`
           )
-          .run();
+          .run(...ctrlArgs);
         changes += infoApps.changes;
 
         this.db
@@ -325,7 +379,7 @@ export class HistoryStore {
              SET category_name = (
                SELECT dc.name FROM dpi_categories dc WHERE dc.id = traffic_flows.category_id
              )
-             WHERE category_id IS NOT NULL
+             WHERE ${ctrlClause}category_id IS NOT NULL
                AND category_id < 900
                AND EXISTS (
                  SELECT 1 FROM dpi_categories dc
@@ -333,13 +387,14 @@ export class HistoryStore {
                    AND dc.name != COALESCE(traffic_flows.category_name, '')
                )`
           )
-          .run();
+          .run(...ctrlArgs);
       }
 
       const customStmt = this.db.prepare(
         `UPDATE traffic_flows
          SET app_id = ?, app_name = ?, category_id = ?, category_name = ?
-         WHERE dst_domain IS NOT NULL
+         WHERE controller_id = ?
+           AND dst_domain IS NOT NULL
            AND (LOWER(dst_domain) = LOWER(?) OR LOWER(dst_domain) LIKE '%.' || LOWER(?))
            AND (
              COALESCE(app_id, -1) != ? OR
@@ -354,6 +409,7 @@ export class HistoryStore {
           r.app_name,
           r.category_id,
           r.category_name,
+          r.controller_id || "ctrl-primary",
           r.domain_pattern,
           r.domain_pattern,
           r.app_id,
@@ -376,25 +432,25 @@ export class HistoryStore {
     this.db.close();
   }
 
-  upsertSites(sites, observedAt) {
+  upsertSites(sites, observedAt, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
-      INSERT INTO sites (id, name, internal_reference, first_seen_at, last_seen_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO sites (controller_id, id, name, internal_reference, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET
         name = excluded.name,
         internal_reference = excluded.internal_reference,
         last_seen_at = excluded.last_seen_at
     `);
     for (const s of sites) {
-      stmt.run(s.id, s.name, s.internalReference ?? null, observedAt, observedAt);
+      stmt.run(controllerId, s.id, s.name, s.internalReference ?? null, observedAt, observedAt);
     }
   }
 
-  upsertDevices(devices, siteId, observedAt) {
+  upsertDevices(devices, siteId, observedAt, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
-      INSERT INTO devices (id, site_id, name, model, role, ip, mac, firmware, state, first_seen_at, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO devices (controller_id, id, site_id, name, model, role, ip, mac, firmware, state, first_seen_at, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET
         site_id = excluded.site_id,
         name = excluded.name,
         model = excluded.model,
@@ -407,6 +463,7 @@ export class HistoryStore {
     `);
     for (const d of devices) {
       stmt.run(
+        controllerId,
         d.id,
         siteId,
         d.name,
@@ -422,11 +479,11 @@ export class HistoryStore {
     }
   }
 
-  upsertNetworks(networks, siteId, observedAt) {
+  upsertNetworks(networks, siteId, observedAt, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
-      INSERT INTO networks (id, site_id, name, vlan_id, subnet, gateway_ip, dhcp_enabled, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO networks (controller_id, id, site_id, name, vlan_id, subnet, gateway_ip, dhcp_enabled, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET
         site_id = excluded.site_id,
         name = excluded.name,
         vlan_id = excluded.vlan_id,
@@ -437,6 +494,7 @@ export class HistoryStore {
     `);
     for (const n of networks) {
       stmt.run(
+        controllerId,
         n.id,
         siteId,
         n.name,
@@ -449,11 +507,11 @@ export class HistoryStore {
     }
   }
 
-  upsertClients(clients, siteId, observedAt) {
+  upsertClients(clients, siteId, observedAt, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
-      INSERT INTO clients (id, site_id, hostname, mac, ip, connection_type, uplink_device_id, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO clients (controller_id, id, site_id, hostname, mac, ip, connection_type, uplink_device_id, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET
         site_id = excluded.site_id,
         hostname = excluded.hostname,
         mac = excluded.mac,
@@ -464,6 +522,7 @@ export class HistoryStore {
     `);
     for (const c of clients) {
       stmt.run(
+        controllerId,
         c.id,
         siteId,
         c.hostname,
@@ -476,12 +535,12 @@ export class HistoryStore {
     }
   }
 
-  startCollectionRun({ jobName, siteId = null, startedAt = new Date().toISOString() }) {
+  startCollectionRun({ jobName, siteId = null, controllerId = "ctrl-primary", startedAt = new Date().toISOString() }) {
     const res = this.db
       .prepare(
-        `INSERT INTO collection_runs (job_name, site_id, started_at, status) VALUES (?, ?, ?, 'running')`
+        `INSERT INTO collection_runs (controller_id, job_name, site_id, started_at, status) VALUES (?, ?, ?, ?, 'running')`
       )
-      .run(jobName, siteId, startedAt);
+      .run(controllerId, jobName, siteId, startedAt);
     return Number(res.lastInsertRowid);
   }
 
@@ -524,16 +583,17 @@ export class HistoryStore {
       );
   }
 
-  insertDeviceMetrics(rows, runId) {
+  insertDeviceMetrics(rows, runId, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO device_metrics
-        (time, site_id, device_id, cpu_percent, memory_percent, uptime_seconds, source, collection_run_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, device_id, cpu_percent, memory_percent, uptime_seconds, source, collection_run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     let skipped = 0;
     for (const r of rows) {
       const info = stmt.run(
+        controllerId,
         r.time,
         r.site_id,
         r.device_id,
@@ -549,16 +609,17 @@ export class HistoryStore {
     return { inserted, skipped };
   }
 
-  insertWanMetrics(rows, runId) {
+  insertWanMetrics(rows, runId, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO wan_metrics
-        (time, site_id, gateway_device_id, rx_bits_per_second, tx_bits_per_second, rx_bytes_per_second, tx_bytes_per_second, source, collection_run_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, gateway_device_id, rx_bits_per_second, tx_bits_per_second, rx_bytes_per_second, tx_bytes_per_second, source, collection_run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     let skipped = 0;
     for (const r of rows) {
       const info = stmt.run(
+        controllerId,
         r.time,
         r.site_id,
         r.gateway_device_id,
@@ -575,16 +636,17 @@ export class HistoryStore {
     return { inserted, skipped };
   }
 
-  insertClientSnapshots(rows, runId) {
+  insertClientSnapshots(rows, runId, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO client_snapshots
-        (time, site_id, device_id, connected_client_count, api_total_count, normalized_count, collection_run_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, device_id, connected_client_count, api_total_count, normalized_count, collection_run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     let skipped = 0;
     for (const r of rows) {
       const info = stmt.run(
+        controllerId,
         r.time,
         r.site_id,
         r.device_id ?? null,
@@ -599,25 +661,26 @@ export class HistoryStore {
     return { inserted, skipped };
   }
 
-  recordDeviceStatusTransitions(devices, siteId, observedAt, runId) {
+  recordDeviceStatusTransitions(devices, siteId, observedAt, runId, controllerId = "ctrl-primary") {
     const latestStmt = this.db.prepare(`
       SELECT status FROM device_status_history
-      WHERE device_id = ?
+      WHERE controller_id = ? AND device_id = ?
       ORDER BY time DESC, id DESC
       LIMIT 1
     `);
     const insertStmt = this.db.prepare(`
       INSERT OR IGNORE INTO device_status_history
-        (time, site_id, device_id, status, previous_status, collection_run_id)
-      VALUES (?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, device_id, status, previous_status, collection_run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     let skipped = 0;
 
     for (const d of devices) {
-      const prev = latestStmt.get(d.id);
+      const prev = latestStmt.get(controllerId, d.id);
       if (!prev || prev.status !== d.state) {
         const info = insertStmt.run(
+          controllerId,
           observedAt,
           siteId,
           d.id,
@@ -632,20 +695,20 @@ export class HistoryStore {
     return { inserted, skipped };
   }
 
-  insertValidationHistory(siteId, report, runId) {
+  insertValidationHistory(siteId, report, runId, controllerId = "ctrl-primary") {
     const hasMismatch = report.reconciliation.some((r) => r.status === "mismatch");
     const status = hasMismatch || report.summary.devices_with_issues > 0 ? "warning" : "ok";
     this.db
       .prepare(
-        `INSERT INTO validation_history (time, site_id, status, report_json, collection_run_id)
-         VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO validation_history (controller_id, time, site_id, status, report_json, collection_run_id)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(report.validated_at, siteId, status, JSON.stringify(report), runId);
+      .run(controllerId, report.validated_at, siteId, status, JSON.stringify(report), runId);
   }
 
-  queryWanHistory({ from, to, siteId, deviceId, bucketSeconds }) {
-    const params = [bucketSeconds, bucketSeconds, from, to];
-    let filterSql = "time >= ? AND time <= ?";
+  queryWanHistory({ from, to, siteId, deviceId, bucketSeconds, controllerId = "ctrl-primary" }) {
+    const params = [bucketSeconds, bucketSeconds, controllerId, from, to];
+    let filterSql = "controller_id = ? AND time >= ? AND time <= ?";
     if (siteId && siteId !== "all") {
       filterSql += " AND site_id = ?";
       params.push(siteId);
@@ -690,9 +753,9 @@ export class HistoryStore {
     }));
   }
 
-  queryDeviceHistory({ from, to, siteId, deviceId, bucketSeconds }) {
-    const params = [bucketSeconds, bucketSeconds, from, to];
-    let filterSql = "m.time >= ? AND m.time <= ?";
+  queryDeviceHistory({ from, to, siteId, deviceId, bucketSeconds, controllerId = "ctrl-primary" }) {
+    const params = [bucketSeconds, bucketSeconds, controllerId, from, to];
+    let filterSql = "m.controller_id = ? AND m.time >= ? AND m.time <= ?";
     if (siteId && siteId !== "all") {
       filterSql += " AND m.site_id = ?";
       params.push(siteId);
@@ -713,7 +776,7 @@ export class HistoryStore {
            MAX(m.uptime_seconds) AS uptime_seconds,
            COUNT(*) AS sample_count
          FROM device_metrics m
-         LEFT JOIN devices d ON d.id = m.device_id
+         LEFT JOIN devices d ON d.controller_id = m.controller_id AND d.id = m.device_id
          WHERE ${filterSql}
          GROUP BY bucket_time, m.device_id
          ORDER BY bucket_time ASC
@@ -732,9 +795,9 @@ export class HistoryStore {
     }));
   }
 
-  queryClientHistory({ from, to, siteId, deviceId = null, bucketSeconds }) {
-    const params = [bucketSeconds, bucketSeconds, from, to];
-    let filterSql = "time >= ? AND time <= ?";
+  queryClientHistory({ from, to, siteId, deviceId = null, bucketSeconds, controllerId = "ctrl-primary" }) {
+    const params = [bucketSeconds, bucketSeconds, controllerId, from, to];
+    let filterSql = "controller_id = ? AND time >= ? AND time <= ?";
     if (siteId && siteId !== "all") {
       filterSql += " AND site_id = ?";
       params.push(siteId);
@@ -771,9 +834,9 @@ export class HistoryStore {
     }));
   }
 
-  queryDeviceStatusHistory({ from, to, siteId, deviceId }) {
-    const params = [from, to];
-    let filterSql = "h.time >= ? AND h.time <= ?";
+  queryDeviceStatusHistory({ from, to, siteId, deviceId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
+    let filterSql = "h.controller_id = ? AND h.time >= ? AND h.time <= ?";
     if (siteId && siteId !== "all") {
       filterSql += " AND h.site_id = ?";
       params.push(siteId);
@@ -787,7 +850,7 @@ export class HistoryStore {
       .prepare(
         `SELECT h.time, h.site_id, h.device_id, d.name AS device_name, d.model, h.status, h.previous_status
          FROM device_status_history h
-         LEFT JOIN devices d ON d.id = h.device_id
+         LEFT JOIN devices d ON d.controller_id = h.controller_id AND d.id = h.device_id
          WHERE ${filterSql}
          ORDER BY h.time DESC
          LIMIT 500`
@@ -795,8 +858,8 @@ export class HistoryStore {
       .all(...params);
   }
 
-  queryTrafficAnalytics({ from, to, siteId }) {
-    const params = [from, to];
+  queryTrafficAnalytics({ from, to, siteId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (siteId && siteId !== "all") {
       siteClause = " AND site_id = ?";
@@ -814,7 +877,7 @@ export class HistoryStore {
            MAX(tx_bytes_per_second) AS max_tx_bps,
            MIN(tx_bytes_per_second) AS min_tx_bps
          FROM wan_metrics
-         WHERE time >= ? AND time <= ?${siteClause}`
+         WHERE controller_id = ? AND time >= ? AND time <= ?${siteClause}`
       )
       .get(...params);
 
@@ -826,7 +889,7 @@ export class HistoryStore {
            MAX(connected_client_count) AS max_clients,
            MIN(connected_client_count) AS min_clients
          FROM client_snapshots
-         WHERE time >= ? AND time <= ? AND device_id IS NULL${siteClause}`
+         WHERE controller_id = ? AND time >= ? AND time <= ? AND device_id IS NULL${siteClause}`
       )
       .get(...params);
 
@@ -849,8 +912,8 @@ export class HistoryStore {
     };
   }
 
-  queryTopDevices({ from, to, siteId, limit = 10 }) {
-    const params = [from, to];
+  queryTopDevices({ from, to, siteId, limit = 10, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (siteId && siteId !== "all") {
       siteClause = " AND m.site_id = ?";
@@ -867,8 +930,8 @@ export class HistoryStore {
            ROUND(AVG(m.memory_percent), 1) AS avg_memory_percent,
            COUNT(m.id) AS sample_count
          FROM device_metrics m
-         JOIN devices d ON d.id = m.device_id
-         WHERE m.time >= ? AND m.time <= ?${siteClause}
+         JOIN devices d ON d.controller_id = m.controller_id AND d.id = m.device_id
+         WHERE m.controller_id = ? AND m.time >= ? AND m.time <= ?${siteClause}
          GROUP BY d.id
          ORDER BY avg_cpu_percent DESC
          LIMIT ?`
@@ -876,30 +939,36 @@ export class HistoryStore {
       .all(...params);
   }
 
-  queryStoredDevices(siteId) {
+  queryStoredDevices(siteId, controllerId = "ctrl-primary") {
     if (siteId && siteId !== "all") {
-      return this.db.prepare("SELECT * FROM devices WHERE site_id = ? ORDER BY name ASC").all(siteId);
+      return this.db
+        .prepare("SELECT * FROM devices WHERE controller_id = ? AND site_id = ? ORDER BY name ASC")
+        .all(controllerId, siteId);
     }
-    return this.db.prepare("SELECT * FROM devices ORDER BY name ASC").all();
+    return this.db
+      .prepare("SELECT * FROM devices WHERE controller_id = ? ORDER BY name ASC")
+      .all(controllerId);
   }
 
-  queryStoredSites() {
-    return this.db.prepare("SELECT * FROM sites ORDER BY name ASC").all();
+  queryStoredSites(controllerId = "ctrl-primary") {
+    return this.db
+      .prepare("SELECT * FROM sites WHERE controller_id = ? ORDER BY name ASC")
+      .all(controllerId);
   }
 
-  queryCollectionRuns({ limit = 50 } = {}) {
+  queryCollectionRuns({ limit = 50, controllerId = "ctrl-primary" } = {}) {
     return this.db
       .prepare(
-        `SELECT * FROM collection_runs ORDER BY id DESC LIMIT ?`
+        `SELECT * FROM collection_runs WHERE controller_id = ? ORDER BY id DESC LIMIT ?`
       )
-      .all(limit)
+      .all(controllerId, limit)
       .map((r) => ({
         ...r,
         resource_status: r.resource_status_json ? JSON.parse(r.resource_status_json) : null,
       }));
   }
 
-  applyRetention({ wanDays = 30, deviceDays = 30, clientDays = 30, runsDays = 90, dryRun = true } = {}) {
+  applyRetention({ wanDays = 30, deviceDays = 30, clientDays = 30, runsDays = 90, dryRun = true, controllerId = null } = {}) {
     const cutoff = (days) => new Date(Date.now() - days * 86400 * 1000).toISOString();
     const cutoffs = {
       wan_metrics: cutoff(wanDays),
@@ -907,15 +976,17 @@ export class HistoryStore {
       client_snapshots: cutoff(clientDays),
       collection_runs: cutoff(runsDays),
     };
+    const ctrlClause = controllerId ? "controller_id = ? AND " : "";
+    const args = (ts) => (controllerId ? [controllerId, ts] : [ts]);
 
     if (dryRun) {
       return {
         dry_run: true,
         eligible: {
-          wan_metrics: this.db.prepare("SELECT COUNT(*) AS c FROM wan_metrics WHERE time < ?").get(cutoffs.wan_metrics).c,
-          device_metrics: this.db.prepare("SELECT COUNT(*) AS c FROM device_metrics WHERE time < ?").get(cutoffs.device_metrics).c,
-          client_snapshots: this.db.prepare("SELECT COUNT(*) AS c FROM client_snapshots WHERE time < ?").get(cutoffs.client_snapshots).c,
-          collection_runs: this.db.prepare("SELECT COUNT(*) AS c FROM collection_runs WHERE started_at < ?").get(cutoffs.collection_runs).c,
+          wan_metrics: this.db.prepare(`SELECT COUNT(*) AS c FROM wan_metrics WHERE ${ctrlClause}time < ?`).get(...args(cutoffs.wan_metrics)).c,
+          device_metrics: this.db.prepare(`SELECT COUNT(*) AS c FROM device_metrics WHERE ${ctrlClause}time < ?`).get(...args(cutoffs.device_metrics)).c,
+          client_snapshots: this.db.prepare(`SELECT COUNT(*) AS c FROM client_snapshots WHERE ${ctrlClause}time < ?`).get(...args(cutoffs.client_snapshots)).c,
+          collection_runs: this.db.prepare(`SELECT COUNT(*) AS c FROM collection_runs WHERE ${ctrlClause}started_at < ?`).get(...args(cutoffs.collection_runs)).c,
         },
       };
     }
@@ -923,10 +994,10 @@ export class HistoryStore {
     return {
       dry_run: false,
       deleted: {
-        wan_metrics: this.db.prepare("DELETE FROM wan_metrics WHERE time < ?").run(cutoffs.wan_metrics).changes,
-        device_metrics: this.db.prepare("DELETE FROM device_metrics WHERE time < ?").run(cutoffs.device_metrics).changes,
-        client_snapshots: this.db.prepare("DELETE FROM client_snapshots WHERE time < ?").run(cutoffs.client_snapshots).changes,
-        collection_runs: this.db.prepare("DELETE FROM collection_runs WHERE started_at < ?").run(cutoffs.collection_runs).changes,
+        wan_metrics: this.db.prepare(`DELETE FROM wan_metrics WHERE ${ctrlClause}time < ?`).run(...args(cutoffs.wan_metrics)).changes,
+        device_metrics: this.db.prepare(`DELETE FROM device_metrics WHERE ${ctrlClause}time < ?`).run(...args(cutoffs.device_metrics)).changes,
+        client_snapshots: this.db.prepare(`DELETE FROM client_snapshots WHERE ${ctrlClause}time < ?`).run(...args(cutoffs.client_snapshots)).changes,
+        collection_runs: this.db.prepare(`DELETE FROM collection_runs WHERE ${ctrlClause}started_at < ?`).run(...args(cutoffs.collection_runs)).changes,
       },
     };
   }
@@ -957,27 +1028,28 @@ export class HistoryStore {
     }
   }
 
-  upsertWanInterfaces(wans, siteId, observedAt) {
+  upsertWanInterfaces(wans, siteId, observedAt, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
-      INSERT INTO wan_interfaces (id, site_id, name, last_seen_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET name = excluded.name, last_seen_at = excluded.last_seen_at
+      INSERT INTO wan_interfaces (controller_id, id, site_id, name, last_seen_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET name = excluded.name, last_seen_at = excluded.last_seen_at
     `);
     for (const w of wans) {
-      stmt.run(String(w.id), siteId, String(w.name ?? w.id), observedAt);
+      stmt.run(controllerId, String(w.id), siteId, String(w.name ?? w.id), observedAt);
     }
   }
 
-  insertDeviceUplinkMetrics(rows, runId) {
+  insertDeviceUplinkMetrics(rows, runId, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO device_uplink_metrics
-        (time, site_id, device_id, rx_bits_per_second, tx_bits_per_second, rx_bytes_per_second, tx_bytes_per_second, collection_run_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, device_id, rx_bits_per_second, tx_bits_per_second, rx_bytes_per_second, tx_bytes_per_second, collection_run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     let skipped = 0;
     for (const r of rows) {
       const info = stmt.run(
+        controllerId,
         r.time,
         r.site_id,
         r.device_id,
@@ -1000,14 +1072,15 @@ export class HistoryStore {
     rxBytes,
     txBytes,
     collectionRunId = null,
+    controllerId = "ctrl-primary",
   }) {
     const prev = this.db
       .prepare(
         `SELECT rx_bytes, tx_bytes FROM traffic_snapshots
-         WHERE client_id = ? AND timestamp < ?
+         WHERE controller_id = ? AND client_id = ? AND timestamp < ?
          ORDER BY timestamp DESC LIMIT 1`
       )
-      .get(clientId, timestamp);
+      .get(controllerId, clientId, timestamp);
 
     const { rxDelta, txDelta, counterReset } = computeCounterDelta(prev, {
       rx_bytes: rxBytes,
@@ -1017,10 +1090,11 @@ export class HistoryStore {
     const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO traffic_snapshots
-           (timestamp, site_id, client_id, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, timestamp, site_id, client_id, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         timestamp,
         siteId,
         clientId,
@@ -1050,15 +1124,16 @@ export class HistoryStore {
     rxBytes,
     txBytes,
     collectionRunId = null,
+    controllerId = "ctrl-primary",
   }) {
     const prev = this.db
       .prepare(
         `SELECT rx_bytes, tx_bytes FROM application_traffic
-         WHERE site_id = ? AND COALESCE(client_id, '__SITE__') = COALESCE(?, '__SITE__')
+         WHERE controller_id = ? AND site_id = ? AND COALESCE(client_id, '__SITE__') = COALESCE(?, '__SITE__')
            AND app_id = ? AND timestamp < ?
          ORDER BY timestamp DESC LIMIT 1`
       )
-      .get(siteId, clientId, appId, timestamp);
+      .get(controllerId, siteId, clientId, appId, timestamp);
 
     const { rxDelta, txDelta, counterReset } = computeCounterDelta(prev, {
       rx_bytes: rxBytes,
@@ -1068,10 +1143,11 @@ export class HistoryStore {
     const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO application_traffic
-           (timestamp, site_id, client_id, app_id, app_name, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, timestamp, site_id, client_id, app_id, app_name, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         timestamp,
         siteId,
         clientId,
@@ -1097,15 +1173,16 @@ export class HistoryStore {
     rxBytes,
     txBytes,
     collectionRunId = null,
+    controllerId = "ctrl-primary",
   }) {
     const prev = this.db
       .prepare(
         `SELECT rx_bytes, tx_bytes FROM category_traffic
-         WHERE site_id = ? AND COALESCE(client_id, '__SITE__') = COALESCE(?, '__SITE__')
+         WHERE controller_id = ? AND site_id = ? AND COALESCE(client_id, '__SITE__') = COALESCE(?, '__SITE__')
            AND category_id = ? AND timestamp < ?
          ORDER BY timestamp DESC LIMIT 1`
       )
-      .get(siteId, clientId, categoryId, timestamp);
+      .get(controllerId, siteId, clientId, categoryId, timestamp);
 
     const { rxDelta, txDelta, counterReset } = computeCounterDelta(prev, {
       rx_bytes: rxBytes,
@@ -1115,10 +1192,11 @@ export class HistoryStore {
     const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO category_traffic
-           (timestamp, site_id, client_id, category_id, category_name, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, timestamp, site_id, client_id, category_id, category_name, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset, collection_run_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         timestamp,
         siteId,
         clientId,
@@ -1135,12 +1213,12 @@ export class HistoryStore {
     return { inserted: info.changes > 0 ? 1 : 0, counterReset };
   }
 
-  startTrafficCollectionRun({ siteId = null, startTime = new Date().toISOString() }) {
+  startTrafficCollectionRun({ siteId = null, controllerId = "ctrl-primary", startTime = new Date().toISOString() }) {
     const res = this.db
       .prepare(
-        `INSERT INTO traffic_collection_runs (site_id, start_time, status) VALUES (?, ?, 'running')`
+        `INSERT INTO traffic_collection_runs (controller_id, site_id, start_time, status) VALUES (?, ?, ?, 'running')`
       )
-      .run(siteId, startTime);
+      .run(controllerId, siteId, startTime);
     return Number(res.lastInsertRowid);
   }
 
@@ -1170,15 +1248,15 @@ export class HistoryStore {
       );
   }
 
-  queryWanInterfaces(siteId) {
+  queryWanInterfaces(siteId, controllerId = "ctrl-primary") {
     if (siteId && siteId !== "all") {
       return this.db
-        .prepare("SELECT id, site_id, name, last_seen_at FROM wan_interfaces WHERE site_id = ? ORDER BY name ASC")
-        .all(siteId);
+        .prepare("SELECT id, site_id, name, last_seen_at FROM wan_interfaces WHERE controller_id = ? AND site_id = ? ORDER BY name ASC")
+        .all(controllerId, siteId);
     }
     return this.db
-      .prepare("SELECT id, site_id, name, last_seen_at FROM wan_interfaces ORDER BY name ASC")
-      .all();
+      .prepare("SELECT id, site_id, name, last_seen_at FROM wan_interfaces WHERE controller_id = ? ORDER BY name ASC")
+      .all(controllerId);
   }
 
   queryDpiCatalogSummary({ search = "", limit = 100 } = {}) {
@@ -1203,8 +1281,8 @@ export class HistoryStore {
     };
   }
 
-  queryDeviceUplinkTraffic({ from, to, siteId }) {
-    const params = [from, to];
+  queryDeviceUplinkTraffic({ from, to, siteId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (siteId && siteId !== "all") {
       siteClause = " AND m.site_id = ?";
@@ -1225,8 +1303,8 @@ export class HistoryStore {
            COUNT(m.id) AS samples,
            MAX(m.time) AS last_sample_at
          FROM device_uplink_metrics m
-         JOIN devices d ON d.id = m.device_id
-         WHERE m.time >= ? AND m.time <= ?${siteClause}
+         JOIN devices d ON d.controller_id = m.controller_id AND d.id = m.device_id
+         WHERE m.controller_id = ? AND m.time >= ? AND m.time <= ?${siteClause}
          GROUP BY d.id
          ORDER BY (COALESCE(AVG(m.rx_bytes_per_second), 0) + COALESCE(AVG(m.tx_bytes_per_second), 0)) DESC`
       )
@@ -1238,8 +1316,8 @@ export class HistoryStore {
     }));
   }
 
-  queryTopTalkers({ from, to, siteId, direction = "both", limit = 25 }) {
-    const params = [from, to];
+  queryTopTalkers({ from, to, siteId, direction = "both", limit = 25, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (siteId && siteId !== "all") {
       siteClause = " AND t.site_id = ?";
@@ -1269,8 +1347,8 @@ export class HistoryStore {
            SUM(t.counter_reset) AS counter_resets,
            COUNT(t.id) AS samples
          FROM traffic_snapshots t
-         JOIN clients c ON c.id = t.client_id
-         WHERE t.timestamp >= ? AND t.timestamp <= ?
+         JOIN clients c ON c.controller_id = t.controller_id AND c.id = t.client_id
+         WHERE t.controller_id = ? AND t.timestamp >= ? AND t.timestamp <= ?
            AND (t.rx_delta_bytes IS NOT NULL OR t.tx_delta_bytes IS NOT NULL OR t.counter_reset = 1)${siteClause}
          GROUP BY c.id
          ORDER BY ${orderExpr}
@@ -1279,9 +1357,9 @@ export class HistoryStore {
       .all(...params);
   }
 
-  queryApplicationTraffic({ from, to, siteId, clientId }) {
-    const params = [from, to];
-    let filters = "timestamp >= ? AND timestamp <= ? AND (rx_delta_bytes IS NOT NULL OR tx_delta_bytes IS NOT NULL)";
+  queryApplicationTraffic({ from, to, siteId, clientId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
+    let filters = "controller_id = ? AND timestamp >= ? AND timestamp <= ? AND (rx_delta_bytes IS NOT NULL OR tx_delta_bytes IS NOT NULL)";
     if (siteId && siteId !== "all") {
       filters += " AND site_id = ?";
       params.push(siteId);
@@ -1309,9 +1387,9 @@ export class HistoryStore {
       .all(...params);
   }
 
-  queryCategoryTraffic({ from, to, siteId, clientId }) {
-    const params = [from, to];
-    let filters = "timestamp >= ? AND timestamp <= ? AND (rx_delta_bytes IS NOT NULL OR tx_delta_bytes IS NOT NULL)";
+  queryCategoryTraffic({ from, to, siteId, clientId, controllerId = "ctrl-primary" }) {
+    const params = [controllerId, from, to];
+    let filters = "controller_id = ? AND timestamp >= ? AND timestamp <= ? AND (rx_delta_bytes IS NOT NULL OR tx_delta_bytes IS NOT NULL)";
     if (siteId && siteId !== "all") {
       filters += " AND site_id = ?";
       params.push(siteId);
@@ -1338,11 +1416,11 @@ export class HistoryStore {
       .all(...params);
   }
 
-  recordV2ClientCounterSnapshots(activeClients, localSiteSlug = "default", observedAt) {
+  recordV2ClientCounterSnapshots(activeClients, localSiteSlug = "default", observedAt, controllerId = "ctrl-primary") {
     if (!Array.isArray(activeClients) || activeClients.length === 0) {
       return { inserted: 0, skipped: 0 };
     }
-    const storedSites = this.queryStoredSites();
+    const storedSites = this.queryStoredSites(controllerId);
     let targetSiteId = storedSites.find(
       (s) => s.internal_reference === localSiteSlug || s.id === localSiteSlug
     )?.id;
@@ -1353,19 +1431,20 @@ export class HistoryStore {
       targetSiteId = localSiteSlug || "default";
       this.upsertSites(
         [{ id: targetSiteId, name: targetSiteId, internalReference: localSiteSlug }],
-        observedAt
+        observedAt,
+        controllerId
       );
     }
 
     const existingRows = this.db
-      .prepare("SELECT id, LOWER(mac) AS mac FROM clients WHERE site_id = ? AND mac IS NOT NULL")
-      .all(targetSiteId);
+      .prepare("SELECT id, LOWER(mac) AS mac FROM clients WHERE controller_id = ? AND site_id = ? AND mac IS NOT NULL")
+      .all(controllerId, targetSiteId);
     const macToId = new Map(existingRows.map((r) => [r.mac, r.id]));
 
     const upsertClientStmt = this.db.prepare(`
-      INSERT INTO clients (id, site_id, hostname, mac, ip, connection_type, uplink_device_id, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
+      INSERT INTO clients (controller_id, id, site_id, hostname, mac, ip, connection_type, uplink_device_id, last_seen_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, id) DO UPDATE SET
         hostname = COALESCE(excluded.hostname, clients.hostname),
         ip = COALESCE(excluded.ip, clients.ip),
         connection_type = COALESCE(excluded.connection_type, clients.connection_type),
@@ -1389,7 +1468,7 @@ export class HistoryStore {
         const hostname = String(c.hostname || c.name || c.display_name || mac);
         const ip = c.ip ? String(c.ip) : c.fixed_ip ? String(c.fixed_ip) : null;
         const connType = c.is_wired ? "wired" : "wireless";
-        upsertClientStmt.run(cid, targetSiteId, hostname, mac, ip, connType, null, observedAt);
+        upsertClientStmt.run(controllerId, cid, targetSiteId, hostname, mac, ip, connType, null, observedAt);
         macToId.set(mac, cid);
       }
 
@@ -1399,6 +1478,7 @@ export class HistoryStore {
         clientId: cid,
         rxBytes,
         txBytes,
+        controllerId,
       });
       if (res.inserted) inserted += 1;
       else skipped += 1;
@@ -1406,36 +1486,36 @@ export class HistoryStore {
     return { inserted, skipped };
   }
 
-  queryClientTrafficHistory({ from, to, siteId, clientId, bucketSeconds = 60 }) {
+  queryClientTrafficHistory({ from, to, siteId, clientId, bucketSeconds = 60, controllerId = "ctrl-primary" }) {
     let resolvedClient = null;
     let targetMac = null;
 
     if (clientId === "first") {
-      const flowSiteId = this.resolveFlowSiteFilter(siteId);
+      const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
       const topFlowRow = flowSiteId
         ? this.db
             .prepare(
               `SELECT client_mac FROM traffic_flows
-               WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL AND site_id = ?
+               WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL AND site_id = ?
                GROUP BY client_mac
                ORDER BY SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) DESC
                LIMIT 1`
             )
-            .get(from, to, flowSiteId)
+            .get(controllerId, from, to, flowSiteId)
         : this.db
             .prepare(
               `SELECT client_mac FROM traffic_flows
-               WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL
+               WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL
                GROUP BY client_mac
                ORDER BY SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) DESC
                LIMIT 1`
             )
-            .get(from, to);
+            .get(controllerId, from, to);
 
       if (topFlowRow?.client_mac) {
         targetMac = topFlowRow.client_mac.toLowerCase();
       } else {
-        const storedFirst = this.queryStoredClients(siteId, 1)[0];
+        const storedFirst = this.queryStoredClients(siteId, 1, controllerId)[0];
         if (storedFirst) {
           resolvedClient = storedFirst;
           targetMac = storedFirst.mac ? storedFirst.mac.toLowerCase() : null;
@@ -1447,8 +1527,8 @@ export class HistoryStore {
       const lookupId = targetMac || clientId;
       resolvedClient =
         this.db
-          .prepare("SELECT * FROM clients WHERE id = ? OR LOWER(mac) = LOWER(?) LIMIT 1")
-          .get(lookupId, lookupId) ?? null;
+          .prepare("SELECT * FROM clients WHERE controller_id = ? AND (id = ? OR LOWER(mac) = LOWER(?)) LIMIT 1")
+          .get(controllerId, lookupId, lookupId) ?? null;
       if (resolvedClient?.mac) {
         targetMac = resolvedClient.mac.toLowerCase();
       } else if (/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(lookupId)) {
@@ -1464,13 +1544,13 @@ export class HistoryStore {
           .prepare(
             `SELECT ca.*, ap.name AS ap_name, sw.name AS switch_name, ni.name AS network_name
              FROM client_association ca
-             LEFT JOIN device_inventory ap ON ap.mac = ca.ap_mac
-             LEFT JOIN device_inventory sw ON sw.mac = ca.switch_mac
-             LEFT JOIN network_inventory ni ON ni.network_id = ca.network_id
-             WHERE LOWER(ca.mac) = LOWER(?)
+             LEFT JOIN device_inventory ap ON ap.controller_id = ca.controller_id AND ap.mac = ca.ap_mac
+             LEFT JOIN device_inventory sw ON sw.controller_id = ca.controller_id AND sw.mac = ca.switch_mac
+             LEFT JOIN network_inventory ni ON ni.controller_id = ca.controller_id AND ni.network_id = ca.network_id
+             WHERE ca.controller_id = ? AND LOWER(ca.mac) = LOWER(?)
              ORDER BY ca.last_seen_utc DESC LIMIT 1`
           )
-          .get(targetMac)
+          .get(controllerId, targetMac)
       : null;
 
     // Fallback to flow client metadata if client wasn't in `clients` or `client_association`
@@ -1479,9 +1559,9 @@ export class HistoryStore {
           .prepare(
             `SELECT client_mac, MAX(client_name) AS client_name, MAX(client_ip) AS client_ip,
                     MAX(wan_network) AS wan_network
-             FROM traffic_flows WHERE LOWER(client_mac) = LOWER(?) GROUP BY client_mac LIMIT 1`
+             FROM traffic_flows WHERE controller_id = ? AND LOWER(client_mac) = LOWER(?) GROUP BY client_mac LIMIT 1`
           )
-          .get(targetMac)
+          .get(controllerId, targetMac)
       : null;
 
     if (!resolvedClient && (assoc || flowMeta)) {
@@ -1522,8 +1602,8 @@ export class HistoryStore {
     const matchingClientIds = Array.from(idCandidates);
     if (targetMac) {
       const macMatches = this.db
-        .prepare("SELECT id FROM clients WHERE LOWER(mac) = LOWER(?)")
-        .all(targetMac);
+        .prepare("SELECT id FROM clients WHERE controller_id = ? AND LOWER(mac) = LOWER(?)")
+        .all(controllerId, targetMac);
       for (const m of macMatches) idCandidates.add(m.id);
     }
     const allIds = Array.from(idCandidates);
@@ -1535,11 +1615,11 @@ export class HistoryStore {
         .prepare(
           `SELECT timestamp, rx_bytes, tx_bytes, rx_delta_bytes, tx_delta_bytes, counter_reset
            FROM traffic_snapshots
-           WHERE client_id IN (${placeholders}) AND timestamp >= ? AND timestamp <= ?
+           WHERE controller_id = ? AND client_id IN (${placeholders}) AND timestamp >= ? AND timestamp <= ?
            ORDER BY timestamp ASC
            LIMIT 2000`
         )
-        .all(...allIds, from, to);
+        .all(controllerId, ...allIds, from, to);
     }
 
     // 2. Time-bucketed flow volume history from traffic_flows (v2/traffic-flows)
@@ -1552,16 +1632,16 @@ export class HistoryStore {
                SUM(COALESCE(tx_bytes, 0)) AS tx_delta_bytes,
                COUNT(*) AS flow_count
              FROM traffic_flows
-             WHERE LOWER(client_mac) = LOWER(?) AND observed_at_utc >= ? AND observed_at_utc <= ?
+             WHERE controller_id = ? AND LOWER(client_mac) = LOWER(?) AND observed_at_utc >= ? AND observed_at_utc <= ?
              GROUP BY timestamp
              ORDER BY timestamp ASC
              LIMIT 2000`
           )
-          .all(bucketSeconds, bucketSeconds, targetMac, from, to)
+          .all(bucketSeconds, bucketSeconds, controllerId, targetMac, from, to)
       : [];
 
     const applications = resolvedClient
-      ? this.queryApplicationTraffic({ from, to, siteId, clientId: resolvedClient.id })
+      ? this.queryApplicationTraffic({ from, to, siteId, clientId: resolvedClient.id, controllerId })
       : [];
 
     return {
@@ -1573,9 +1653,9 @@ export class HistoryStore {
     };
   }
 
-  queryRankedClientList({ from, to, siteId, limit = 200 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const params = [from, to];
+  queryRankedClientList({ from, to, siteId, limit = 200, controllerId = "ctrl-primary" } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND site_id = ?";
@@ -1590,14 +1670,14 @@ export class HistoryStore {
            client_mac AS mac,
            SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL${siteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND client_mac IS NOT NULL${siteClause}
          GROUP BY client_mac
          ORDER BY total_bytes DESC
          LIMIT ?`
       )
       .all(...params, limit);
 
-    const stored = this.queryStoredClients(siteId, limit);
+    const stored = this.queryStoredClients(siteId, limit, controllerId);
     const seenMacs = new Set(flowClients.map((c) => String(c.mac || c.id).toLowerCase()));
     const combined = [...flowClients];
     for (const s of stored) {
@@ -1609,30 +1689,34 @@ export class HistoryStore {
     return combined;
   }
 
-  queryStoredClients(siteId, limit = 200) {
+  queryStoredClients(siteId, limit = 200, controllerId = "ctrl-primary") {
     if (siteId && siteId !== "all") {
       return this.db
-        .prepare("SELECT * FROM clients WHERE site_id = ? ORDER BY hostname ASC LIMIT ?")
-        .all(siteId, limit);
+        .prepare("SELECT * FROM clients WHERE controller_id = ? AND site_id = ? ORDER BY hostname ASC LIMIT ?")
+        .all(controllerId, siteId, limit);
     }
-    return this.db.prepare("SELECT * FROM clients ORDER BY hostname ASC LIMIT ?").all(limit);
+    return this.db
+      .prepare("SELECT * FROM clients WHERE controller_id = ? ORDER BY hostname ASC LIMIT ?")
+      .all(controllerId, limit);
   }
 
-  queryTrafficDiagnostics(siteId) {
+  queryTrafficDiagnostics(siteId, controllerId = "ctrl-primary") {
     const runs = this.db
-      .prepare("SELECT * FROM traffic_collection_runs ORDER BY id DESC LIMIT 30")
-      .all()
+      .prepare("SELECT * FROM traffic_collection_runs WHERE controller_id = ? ORDER BY id DESC LIMIT 30")
+      .all(controllerId)
       .map((r) => ({
         ...r,
         errors: r.errors_json ? JSON.parse(r.errors_json) : null,
       }));
     const resets = this.db
-      .prepare("SELECT COUNT(*) AS c FROM traffic_snapshots WHERE counter_reset = 1")
-      .get().c;
-    const snapshotCount = this.db.prepare("SELECT COUNT(*) AS c FROM traffic_snapshots").get().c;
+      .prepare("SELECT COUNT(*) AS c FROM traffic_snapshots WHERE controller_id = ? AND counter_reset = 1")
+      .get(controllerId).c;
+    const snapshotCount = this.db
+      .prepare("SELECT COUNT(*) AS c FROM traffic_snapshots WHERE controller_id = ?")
+      .get(controllerId).c;
     const uplinkCount = this.db
-      .prepare("SELECT COUNT(*) AS c FROM device_uplink_metrics")
-      .get().c;
+      .prepare("SELECT COUNT(*) AS c FROM device_uplink_metrics WHERE controller_id = ?")
+      .get(controllerId).c;
     const dpiCatCount = this.db.prepare("SELECT COUNT(*) AS c FROM dpi_categories").get().c;
     const dpiAppCount = this.db.prepare("SELECT COUNT(*) AS c FROM dpi_applications").get().c;
 
@@ -1651,14 +1735,15 @@ export class HistoryStore {
 
   // ---- Phase 5 Network Inventory, VLAN & Device Intelligence ----
 
-  _logChange({ entityType, entityId, changeType, field = null, oldValue = null, newValue = null, observedAt }) {
+  _logChange({ controllerId = "ctrl-primary", entityType, entityId, changeType, field = null, oldValue = null, newValue = null, observedAt }) {
     this.db
       .prepare(
         `INSERT INTO inventory_change_log
-           (entity_type, entity_id, change_type, field, old_value, new_value, observed_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, entity_type, entity_id, change_type, field, old_value, new_value, observed_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         entityType,
         entityId,
         changeType,
@@ -1669,13 +1754,13 @@ export class HistoryStore {
       );
   }
 
-  upsertInventoryDevices(devices, observedAt) {
-    const getStmt = this.db.prepare("SELECT * FROM device_inventory WHERE device_id = ?");
+  upsertInventoryDevices(devices, observedAt, controllerId = "ctrl-primary") {
+    const getStmt = this.db.prepare("SELECT * FROM device_inventory WHERE controller_id = ? AND device_id = ?");
     const upsertStmt = this.db.prepare(`
       INSERT INTO device_inventory
-        (device_id, mac, site_id, model, model_name, serial, firmware, role, name, ip_address, is_online, adopt_time_utc, first_seen_utc, last_seen_utc, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(device_id) DO UPDATE SET
+        (controller_id, device_id, mac, site_id, model, model_name, serial, firmware, role, name, ip_address, is_online, adopt_time_utc, first_seen_utc, last_seen_utc, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, device_id) DO UPDATE SET
         mac = excluded.mac,
         site_id = excluded.site_id,
         model = excluded.model,
@@ -1692,9 +1777,10 @@ export class HistoryStore {
     `);
 
     for (const d of devices) {
-      const prev = getStmt.get(d.device_id);
+      const prev = getStmt.get(controllerId, d.device_id);
       if (!prev) {
         this._logChange({
+          controllerId,
           entityType: "device",
           entityId: d.device_id,
           changeType: "created",
@@ -1704,6 +1790,7 @@ export class HistoryStore {
       } else {
         if (prev.is_online !== d.is_online && d.is_online !== null) {
           this._logChange({
+            controllerId,
             entityType: "device",
             entityId: d.device_id,
             changeType: d.is_online === 1 ? "online" : "offline",
@@ -1716,6 +1803,7 @@ export class HistoryStore {
         for (const field of ["name", "firmware", "ip_address", "role"]) {
           if ((prev[field] ?? null) !== (d[field] ?? null)) {
             this._logChange({
+              controllerId,
               entityType: "device",
               entityId: d.device_id,
               changeType: "updated",
@@ -1729,6 +1817,7 @@ export class HistoryStore {
       }
 
       upsertStmt.run(
+        controllerId,
         d.device_id,
         d.mac,
         d.site_id,
@@ -1749,12 +1838,12 @@ export class HistoryStore {
     return devices.length;
   }
 
-  upsertDeviceUplinks(uplinks) {
+  upsertDeviceUplinks(uplinks, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT INTO device_uplink_map
-        (device_id, upstream_device, upstream_port, uplink_type, uplink_speed_mbps, depth, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(device_id) DO UPDATE SET
+        (controller_id, device_id, upstream_device, upstream_port, uplink_type, uplink_speed_mbps, depth, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, device_id) DO UPDATE SET
         upstream_device = excluded.upstream_device,
         upstream_port = excluded.upstream_port,
         uplink_type = excluded.uplink_type,
@@ -1764,6 +1853,7 @@ export class HistoryStore {
     `);
     for (const u of uplinks) {
       stmt.run(
+        controllerId,
         u.device_id,
         u.upstream_device,
         u.upstream_port,
@@ -1776,12 +1866,12 @@ export class HistoryStore {
     return uplinks.length;
   }
 
-  upsertSwitchPorts(ports) {
+  upsertSwitchPorts(ports, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT INTO switch_port_state
-        (device_id, port_idx, port_name, is_up, speed_mbps, poe_enabled, poe_state, poe_power_w, vlan_id, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(device_id, port_idx) DO UPDATE SET
+        (controller_id, device_id, port_idx, port_name, is_up, speed_mbps, poe_enabled, poe_state, poe_power_w, vlan_id, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, device_id, port_idx) DO UPDATE SET
         port_name = excluded.port_name,
         is_up = excluded.is_up,
         speed_mbps = excluded.speed_mbps,
@@ -1793,6 +1883,7 @@ export class HistoryStore {
     `);
     for (const p of ports) {
       stmt.run(
+        controllerId,
         p.device_id,
         p.port_idx,
         p.port_name,
@@ -1808,12 +1899,12 @@ export class HistoryStore {
     return ports.length;
   }
 
-  upsertLldpNeighbors(neighbors) {
+  upsertLldpNeighbors(neighbors, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT INTO lldp_neighbors
-        (device_id, local_port, neighbor_mac, neighbor_name, neighbor_model, neighbor_ip, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(device_id, local_port, neighbor_mac) DO UPDATE SET
+        (controller_id, device_id, local_port, neighbor_mac, neighbor_name, neighbor_model, neighbor_ip, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, device_id, local_port, neighbor_mac) DO UPDATE SET
         neighbor_name = excluded.neighbor_name,
         neighbor_model = excluded.neighbor_model,
         neighbor_ip = excluded.neighbor_ip,
@@ -1821,6 +1912,7 @@ export class HistoryStore {
     `);
     for (const l of neighbors) {
       stmt.run(
+        controllerId,
         l.device_id,
         l.local_port,
         l.neighbor_mac,
@@ -1833,13 +1925,13 @@ export class HistoryStore {
     return neighbors.length;
   }
 
-  upsertInventoryNetworks(networks, observedAt) {
-    const getStmt = this.db.prepare("SELECT * FROM network_inventory WHERE network_id = ?");
+  upsertInventoryNetworks(networks, observedAt, controllerId = "ctrl-primary") {
+    const getStmt = this.db.prepare("SELECT * FROM network_inventory WHERE controller_id = ? AND network_id = ?");
     const upsertStmt = this.db.prepare(`
       INSERT INTO network_inventory
-        (network_id, site_id, name, purpose, vlan_id, subnet_cidr, gateway_ip, dhcp_enabled, dhcp_start, dhcp_stop, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(network_id) DO UPDATE SET
+        (controller_id, network_id, site_id, name, purpose, vlan_id, subnet_cidr, gateway_ip, dhcp_enabled, dhcp_start, dhcp_stop, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, network_id) DO UPDATE SET
         site_id = excluded.site_id,
         name = excluded.name,
         purpose = excluded.purpose,
@@ -1853,9 +1945,10 @@ export class HistoryStore {
     `);
 
     for (const n of networks) {
-      const prev = getStmt.get(n.network_id);
+      const prev = getStmt.get(controllerId, n.network_id);
       if (!prev) {
         this._logChange({
+          controllerId,
           entityType: "network",
           entityId: n.network_id,
           changeType: "created",
@@ -1866,6 +1959,7 @@ export class HistoryStore {
         for (const field of ["name", "vlan_id", "subnet_cidr", "gateway_ip", "purpose"]) {
           if ((prev[field] ?? null) !== (n[field] ?? null)) {
             this._logChange({
+              controllerId,
               entityType: "network",
               entityId: n.network_id,
               changeType: "updated",
@@ -1879,6 +1973,7 @@ export class HistoryStore {
       }
 
       upsertStmt.run(
+        controllerId,
         n.network_id,
         n.site_id,
         n.name,
@@ -1895,13 +1990,13 @@ export class HistoryStore {
     return networks.length;
   }
 
-  upsertClientAssociations(clients, observedAt) {
-    const getStmt = this.db.prepare("SELECT * FROM client_association WHERE client_id = ?");
+  upsertClientAssociations(clients, observedAt, controllerId = "ctrl-primary") {
+    const getStmt = this.db.prepare("SELECT * FROM client_association WHERE controller_id = ? AND client_id = ?");
     const upsertStmt = this.db.prepare(`
       INSERT INTO client_association
-        (client_id, mac, site_id, hostname, ap_mac, switch_mac, switch_port, vlan_id, network_id, is_wired, signal_dbm, tx_rate_mbps, rx_rate_mbps, assoc_time_utc, first_seen_utc, last_seen_utc, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(client_id) DO UPDATE SET
+        (controller_id, client_id, mac, site_id, hostname, ap_mac, switch_mac, switch_port, vlan_id, network_id, is_wired, signal_dbm, tx_rate_mbps, rx_rate_mbps, assoc_time_utc, first_seen_utc, last_seen_utc, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, client_id) DO UPDATE SET
         hostname = COALESCE(excluded.hostname, client_association.hostname),
         ap_mac = excluded.ap_mac,
         switch_mac = excluded.switch_mac,
@@ -1918,9 +2013,10 @@ export class HistoryStore {
     `);
 
     for (const c of clients) {
-      const prev = getStmt.get(c.client_id);
+      const prev = getStmt.get(controllerId, c.client_id);
       if (!prev) {
         this._logChange({
+          controllerId,
           entityType: "client",
           entityId: c.client_id,
           changeType: "created",
@@ -1930,6 +2026,7 @@ export class HistoryStore {
       } else {
         if (prev.ap_mac && c.ap_mac && prev.ap_mac !== c.ap_mac) {
           this._logChange({
+            controllerId,
             entityType: "client",
             entityId: c.client_id,
             changeType: "moved_ap",
@@ -1941,6 +2038,7 @@ export class HistoryStore {
         }
         if ((prev.vlan_id ?? null) !== (c.vlan_id ?? null) && (prev.vlan_id !== null || c.vlan_id !== null)) {
           this._logChange({
+            controllerId,
             entityType: "client",
             entityId: c.client_id,
             changeType: "vlan_changed",
@@ -1953,6 +2051,7 @@ export class HistoryStore {
       }
 
       upsertStmt.run(
+        controllerId,
         c.client_id,
         c.mac,
         c.site_id,
@@ -1975,10 +2074,10 @@ export class HistoryStore {
     return clients.length;
   }
 
-  startInventorySyncRun(startedAt = new Date().toISOString()) {
+  startInventorySyncRun(startedAt = new Date().toISOString(), controllerId = "ctrl-primary") {
     const res = this.db
-      .prepare("INSERT INTO inventory_sync_runs (started_at_utc, status) VALUES (?, 'running')")
-      .run(startedAt);
+      .prepare("INSERT INTO inventory_sync_runs (controller_id, started_at_utc, status) VALUES (?, ?, 'running')")
+      .run(controllerId, startedAt);
     return Number(res.lastInsertRowid);
   }
 
@@ -2013,9 +2112,10 @@ export class HistoryStore {
       );
   }
 
-  queryInventorySummary(siteId) {
-    const siteFilter = siteId && siteId !== "all" ? " WHERE site_id = ?" : "";
-    const params = siteId && siteId !== "all" ? [siteId] : [];
+  queryInventorySummary(siteId, controllerId = "ctrl-primary") {
+    const hasSite = Boolean(siteId && siteId !== "all");
+    const siteFilter = hasSite ? " WHERE controller_id = ? AND site_id = ?" : " WHERE controller_id = ?";
+    const params = hasSite ? [controllerId, siteId] : [controllerId];
 
     const roleRows = this.db
       .prepare(`SELECT role, is_online, COUNT(*) AS cnt FROM device_inventory${siteFilter} GROUP BY role, is_online`)
@@ -2040,7 +2140,7 @@ export class HistoryStore {
       .get(...params).c;
     const totalVlans = this.db
       .prepare(
-        `SELECT COUNT(*) AS c FROM network_inventory${siteFilter ? `${siteFilter} AND` : " WHERE"} vlan_id IS NOT NULL`
+        `SELECT COUNT(*) AS c FROM network_inventory${siteFilter} AND vlan_id IS NOT NULL`
       )
       .get(...params).c;
     const totalClients = this.db
@@ -2048,7 +2148,9 @@ export class HistoryStore {
       .get(...params).c;
     const totalPorts = this.db
       .prepare(
-        `SELECT COUNT(*) AS c FROM switch_port_state p JOIN device_inventory d ON d.device_id = p.device_id${siteFilter ? " WHERE d.site_id = ?" : ""}`
+        `SELECT COUNT(*) AS c FROM switch_port_state p
+         JOIN device_inventory d ON d.controller_id = p.controller_id AND d.device_id = p.device_id
+         WHERE p.controller_id = ?${hasSite ? " AND d.site_id = ?" : ""}`
       )
       .get(...params).c;
 
@@ -2061,9 +2163,9 @@ export class HistoryStore {
     };
   }
 
-  queryInventoryDevices({ siteId, role, online, vlan } = {}) {
-    const clauses = [];
-    const params = [];
+  queryInventoryDevices({ siteId, role, online, vlan, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["d.controller_id = ?"];
+    const params = [controllerId];
     if (siteId && siteId !== "all") {
       clauses.push("d.site_id = ?");
       params.push(siteId);
@@ -2076,91 +2178,97 @@ export class HistoryStore {
     if (online === "false" || online === "0") clauses.push("d.is_online = 0");
     if (vlan !== undefined && vlan !== null && vlan !== "") {
       clauses.push(
-        "EXISTS (SELECT 1 FROM client_association c WHERE (c.ap_mac = d.mac OR c.switch_mac = d.mac) AND c.vlan_id = ?)"
+        "EXISTS (SELECT 1 FROM client_association c WHERE c.controller_id = d.controller_id AND (c.ap_mac = d.mac OR c.switch_mac = d.mac) AND c.vlan_id = ?)"
       );
       params.push(Number(vlan));
     }
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     return this.db
       .prepare(
         `SELECT d.*,
            u.upstream_device, u.upstream_port, u.uplink_type, u.uplink_speed_mbps, u.depth,
-           (SELECT COUNT(*) FROM switch_port_state p WHERE p.device_id = d.device_id) AS port_count,
-           (SELECT COUNT(*) FROM client_association c WHERE c.ap_mac = d.mac OR c.switch_mac = d.mac) AS client_count
+           (SELECT COUNT(*) FROM switch_port_state p WHERE p.controller_id = d.controller_id AND p.device_id = d.device_id) AS port_count,
+           (SELECT COUNT(*) FROM client_association c WHERE c.controller_id = d.controller_id AND (c.ap_mac = d.mac OR c.switch_mac = d.mac)) AS client_count
          FROM device_inventory d
-         LEFT JOIN device_uplink_map u ON u.device_id = d.device_id
+         LEFT JOIN device_uplink_map u ON u.controller_id = d.controller_id AND u.device_id = d.device_id
          ${where}
          ORDER BY d.role ASC, d.name ASC`
       )
       .all(...params);
   }
 
-  queryInventoryDeviceDetail(deviceId) {
+  queryInventoryDeviceDetail(deviceId, controllerId = "ctrl-primary") {
     const device = this.db
-      .prepare("SELECT * FROM device_inventory WHERE device_id = ? OR mac = ?")
-      .get(deviceId, deviceId.toLowerCase());
+      .prepare("SELECT * FROM device_inventory WHERE controller_id = ? AND (device_id = ? OR mac = ?)")
+      .get(controllerId, deviceId, deviceId.toLowerCase());
     if (!device) return null;
 
     const uplink =
       this.db
-        .prepare("SELECT * FROM device_uplink_map WHERE device_id = ?")
-        .get(device.device_id) ?? null;
+        .prepare("SELECT * FROM device_uplink_map WHERE controller_id = ? AND device_id = ?")
+        .get(controllerId, device.device_id) ?? null;
     const ports = this.db
-      .prepare("SELECT * FROM switch_port_state WHERE device_id = ? ORDER BY port_idx ASC")
-      .all(device.device_id);
+      .prepare("SELECT * FROM switch_port_state WHERE controller_id = ? AND device_id = ? ORDER BY port_idx ASC")
+      .all(controllerId, device.device_id);
     const neighbors = this.db
-      .prepare("SELECT * FROM lldp_neighbors WHERE device_id = ? ORDER BY local_port ASC")
-      .all(device.device_id);
+      .prepare("SELECT * FROM lldp_neighbors WHERE controller_id = ? AND device_id = ? ORDER BY local_port ASC")
+      .all(controllerId, device.device_id);
     const clients = this.db
       .prepare(
-        "SELECT * FROM client_association WHERE ap_mac = ? OR switch_mac = ? ORDER BY hostname ASC"
+        "SELECT * FROM client_association WHERE controller_id = ? AND (ap_mac = ? OR switch_mac = ?) ORDER BY hostname ASC"
       )
-      .all(device.mac, device.mac);
-    const lifecycle = this.queryDeviceLifecycle(device.device_id);
+      .all(controllerId, device.mac, device.mac);
+    const lifecycle = this.queryDeviceLifecycle(device.device_id, controllerId);
 
     return { device, uplink, ports, neighbors, clients, lifecycle };
   }
 
-  queryInventoryNetworks(siteId) {
+  queryInventoryNetworks(siteId, controllerId = "ctrl-primary") {
     if (siteId && siteId !== "all") {
       return this.db
-        .prepare("SELECT * FROM network_inventory WHERE site_id = ? ORDER BY vlan_id ASC, name ASC")
-        .all(siteId);
+        .prepare("SELECT * FROM network_inventory WHERE controller_id = ? AND site_id = ? ORDER BY vlan_id ASC, name ASC")
+        .all(controllerId, siteId);
     }
     return this.db
-      .prepare("SELECT * FROM network_inventory ORDER BY vlan_id ASC, name ASC")
-      .all();
+      .prepare("SELECT * FROM network_inventory WHERE controller_id = ? ORDER BY vlan_id ASC, name ASC")
+      .all(controllerId);
   }
 
-  queryInventoryVlans(siteId) {
-    const siteFilter = siteId && siteId !== "all" ? "AND n.site_id = ?" : "";
-    const params = siteId && siteId !== "all" ? [siteId] : [];
+  queryInventoryVlans(siteId, controllerId = "ctrl-primary") {
+    const hasSite = Boolean(siteId && siteId !== "all");
+    const siteFilter = hasSite ? "AND n.site_id = ?" : "";
+    const params = hasSite ? [controllerId, siteId] : [controllerId];
     return this.db
       .prepare(
         `SELECT n.*,
-           (SELECT COUNT(*) FROM client_association c WHERE c.vlan_id = n.vlan_id AND c.site_id = n.site_id) AS client_count,
-           (SELECT COUNT(DISTINCT COALESCE(c.ap_mac, c.switch_mac)) FROM client_association c WHERE c.vlan_id = n.vlan_id AND c.site_id = n.site_id) AS device_count
+           (SELECT COUNT(*) FROM client_association c WHERE c.controller_id = n.controller_id AND c.vlan_id = n.vlan_id AND c.site_id = n.site_id) AS client_count,
+           (SELECT COUNT(DISTINCT COALESCE(c.ap_mac, c.switch_mac)) FROM client_association c WHERE c.controller_id = n.controller_id AND c.vlan_id = n.vlan_id AND c.site_id = n.site_id) AS device_count
          FROM network_inventory n
-         WHERE n.vlan_id IS NOT NULL ${siteFilter}
+         WHERE n.controller_id = ? AND n.vlan_id IS NOT NULL ${siteFilter}
          ORDER BY n.vlan_id ASC`
       )
       .all(...params);
   }
 
-  queryInventoryTopology(siteId) {
-    const siteFilter = siteId && siteId !== "all" ? " WHERE site_id = ?" : "";
-    const params = siteId && siteId !== "all" ? [siteId] : [];
+  queryInventoryTopology(siteId, controllerId = "ctrl-primary") {
+    const hasSite = Boolean(siteId && siteId !== "all");
+    const siteFilter = hasSite ? " WHERE controller_id = ? AND site_id = ?" : " WHERE controller_id = ?";
+    const params = hasSite ? [controllerId, siteId] : [controllerId];
     const devices = this.db
       .prepare(`SELECT * FROM device_inventory${siteFilter}`)
       .all(...params);
-    const uplinks = this.db.prepare("SELECT * FROM device_uplink_map").all();
-    const lldpNeighbors = this.db.prepare("SELECT * FROM lldp_neighbors").all();
+    const uplinks = this.db
+      .prepare("SELECT * FROM device_uplink_map WHERE controller_id = ?")
+      .all(controllerId);
+    const lldpNeighbors = this.db
+      .prepare("SELECT * FROM lldp_neighbors WHERE controller_id = ?")
+      .all(controllerId);
     const clientRows = this.db
       .prepare(
         `SELECT COALESCE(ap_mac, switch_mac) AS dev_mac, COUNT(*) AS cnt
          FROM client_association
-         ${siteFilter ? `${siteFilter} AND` : "WHERE"} COALESCE(ap_mac, switch_mac) IS NOT NULL
+         ${siteFilter} AND COALESCE(ap_mac, switch_mac) IS NOT NULL
          GROUP BY dev_mac`
       )
       .all(...params);
@@ -2173,9 +2281,9 @@ export class HistoryStore {
     return buildTopologyGraph({ devices, uplinks, lldpNeighbors, clientCountsByMac });
   }
 
-  queryInventoryClients({ siteId, vlan, apMac, switchMac, limit, offset = 0 } = {}) {
-    const clauses = [];
-    const params = [];
+  queryInventoryClients({ siteId, vlan, apMac, switchMac, limit, offset = 0, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["c.controller_id = ?"];
+    const params = [controllerId];
     if (siteId && siteId !== "all") {
       clauses.push("c.site_id = ?");
       params.push(siteId);
@@ -2192,7 +2300,7 @@ export class HistoryStore {
       clauses.push("c.switch_mac = ?");
       params.push(switchMac.toLowerCase());
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     let limitClause = "";
     if (limit !== undefined && limit !== null && Number.isFinite(Number(limit)) && Number(limit) > 0) {
       const cleanLimit = Math.min(2000, Math.max(1, Math.floor(Number(limit))));
@@ -2207,18 +2315,18 @@ export class HistoryStore {
            sw.name AS switch_name,
            n.name AS network_name
          FROM client_association c
-         LEFT JOIN device_inventory ap ON ap.mac = c.ap_mac
-         LEFT JOIN device_inventory sw ON sw.mac = c.switch_mac
-         LEFT JOIN network_inventory n ON n.network_id = c.network_id
+         LEFT JOIN device_inventory ap ON ap.controller_id = c.controller_id AND ap.mac = c.ap_mac
+         LEFT JOIN device_inventory sw ON sw.controller_id = c.controller_id AND sw.mac = c.switch_mac
+         LEFT JOIN network_inventory n ON n.controller_id = c.controller_id AND n.network_id = c.network_id
          ${where}
          ORDER BY c.hostname ASC${limitClause}`
       )
       .all(...params);
   }
 
-  queryInventoryPorts({ siteId, deviceId } = {}) {
-    const clauses = [];
-    const params = [];
+  queryInventoryPorts({ siteId, deviceId, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["p.controller_id = ?"];
+    const params = [controllerId];
     if (siteId && siteId !== "all") {
       clauses.push("d.site_id = ?");
       params.push(siteId);
@@ -2227,13 +2335,13 @@ export class HistoryStore {
       clauses.push("d.device_id = ?");
       params.push(deviceId);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
 
     const ports = this.db
       .prepare(
         `SELECT p.*, d.name AS device_name, d.mac AS device_mac, d.model AS device_model, d.role AS device_role
          FROM switch_port_state p
-         JOIN device_inventory d ON d.device_id = p.device_id
+         JOIN device_inventory d ON d.controller_id = p.controller_id AND d.device_id = p.device_id
          ${where}
          ORDER BY d.name ASC, p.port_idx ASC`
       )
@@ -2241,9 +2349,9 @@ export class HistoryStore {
 
     const wiredClients = this.db
       .prepare(
-        "SELECT client_id, hostname, mac, switch_mac, switch_port, vlan_id FROM client_association WHERE switch_mac IS NOT NULL AND switch_port IS NOT NULL"
+        "SELECT client_id, hostname, mac, switch_mac, switch_port, vlan_id FROM client_association WHERE controller_id = ? AND switch_mac IS NOT NULL AND switch_port IS NOT NULL"
       )
-      .all();
+      .all(controllerId);
 
     const clientsByPortKey = new Map();
     for (const c of wiredClients) {
@@ -2259,9 +2367,9 @@ export class HistoryStore {
     }));
   }
 
-  queryInventoryChanges({ entityType, changeType, from, to, limit = 100 } = {}) {
-    const clauses = [];
-    const params = [];
+  queryInventoryChanges({ entityType, changeType, from, to, limit = 100, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["controller_id = ?"];
+    const params = [controllerId];
     if (entityType) {
       clauses.push("entity_type = ?");
       params.push(entityType);
@@ -2278,7 +2386,7 @@ export class HistoryStore {
       clauses.push("observed_at_utc <= ?");
       params.push(to);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     params.push(limit);
 
     return this.db
@@ -2288,40 +2396,42 @@ export class HistoryStore {
       .all(...params);
   }
 
-  queryDeviceLifecycle(deviceId) {
+  queryDeviceLifecycle(deviceId, controllerId = "ctrl-primary") {
     const changes = this.db
       .prepare(
         `SELECT observed_at_utc AS time, 'change_log' AS source, change_type AS event, field, old_value, new_value
          FROM inventory_change_log
-         WHERE entity_type = 'device' AND entity_id = ?`
+         WHERE controller_id = ? AND entity_type = 'device' AND entity_id = ?`
       )
-      .all(deviceId);
+      .all(controllerId, deviceId);
 
     const statusEvents = this.db
       .prepare(
         `SELECT time, 'status_history' AS source, status AS event, 'state' AS field, previous_status AS old_value, status AS new_value
          FROM device_status_history
-         WHERE device_id = ?`
+         WHERE controller_id = ? AND device_id = ?`
       )
-      .all(deviceId);
+      .all(controllerId, deviceId);
 
     return [...changes, ...statusEvents].sort((a, b) => b.time.localeCompare(a.time));
   }
 
-  queryInventoryDiagnostics(siteId) {
+  queryInventoryDiagnostics(siteId, controllerId = "ctrl-primary") {
     const runs = this.db
-      .prepare("SELECT * FROM inventory_sync_runs ORDER BY run_id DESC LIMIT 25")
-      .all()
+      .prepare("SELECT * FROM inventory_sync_runs WHERE controller_id = ? ORDER BY run_id DESC LIMIT 25")
+      .all(controllerId)
       .map((r) => ({
         ...r,
         errors: r.errors ? JSON.parse(r.errors) : null,
       }));
-    const summary = this.queryInventorySummary(siteId);
-    const changeCount = this.db.prepare("SELECT COUNT(*) AS c FROM inventory_change_log").get().c;
+    const summary = this.queryInventorySummary(siteId, controllerId);
+    const changeCount = this.db
+      .prepare("SELECT COUNT(*) AS c FROM inventory_change_log WHERE controller_id = ?")
+      .get(controllerId).c;
     const staleCutoff = new Date(Date.now() - 15 * 60_000).toISOString();
     const staleDevices = this.db
-      .prepare("SELECT COUNT(*) AS c FROM device_inventory WHERE updated_at_utc < ?")
-      .get(staleCutoff).c;
+      .prepare("SELECT COUNT(*) AS c FROM device_inventory WHERE controller_id = ? AND updated_at_utc < ?")
+      .get(controllerId, staleCutoff).c;
 
     return {
       summary,
@@ -2333,7 +2443,7 @@ export class HistoryStore {
 
   // ---- Phase 6: v2 Traffic Flows, System Log & Alerting ----
 
-  seedDefaultAlertRules() {
+  seedDefaultAlertRules(controllerId = "ctrl-primary") {
     const nowIso = new Date().toISOString();
     const defaults = [
       {
@@ -2363,11 +2473,11 @@ export class HistoryStore {
     ];
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO alert_rules
-        (rule_id, name, metric_type, threshold_value, window_minutes, severity, enabled, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+        (controller_id, rule_id, name, metric_type, threshold_value, window_minutes, severity, enabled, updated_at_utc)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
     for (const r of defaults) {
-      stmt.run(r.rule_id, r.name, r.metric_type, r.threshold_value, r.window_minutes, r.severity, nowIso);
+      stmt.run(controllerId, r.rule_id, r.name, r.metric_type, r.threshold_value, r.window_minutes, r.severity, nowIso);
     }
   }
 
@@ -2383,20 +2493,20 @@ export class HistoryStore {
     return { apps, cats };
   }
 
-  insertTrafficFlows(flows, { updateRollups = true, updateDomainVisibility = true } = {}) {
+  insertTrafficFlows(flows, { updateRollups = true, updateDomainVisibility = true, controllerId = "ctrl-primary" } = {}) {
     if (!flows || flows.length === 0) return { inserted: 0, updated: 0, skipped: 0 };
 
     const checkStmt = this.db.prepare(
       `SELECT rx_bytes, tx_bytes, packets_rx, packets_tx, flow_count, duration_ms, app_name, category_name
-       FROM traffic_flows WHERE flow_id = ?`
+       FROM traffic_flows WHERE controller_id = ? AND flow_id = ?`
     );
     const insertStmt = this.db.prepare(`
       INSERT INTO traffic_flows
-        (flow_id, site_id, observed_at_utc, action, direction, protocol, service, risk,
+        (controller_id, flow_id, site_id, observed_at_utc, action, direction, protocol, service, risk,
          client_mac, client_ip, client_name, dst_ip, dst_port, dst_domain, dst_region, dst_zone,
          wan_network, app_id, app_name, category_id, category_name, policy_name,
          flow_count, duration_ms, rx_bytes, tx_bytes, packets_rx, packets_tx)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const upsertStmt = this.db.prepare(`
       UPDATE traffic_flows SET
@@ -2432,7 +2542,7 @@ export class HistoryStore {
           WHEN packets_tx IS NULL OR ? > packets_tx THEN ?
           ELSE packets_tx
         END
-      WHERE flow_id = ?
+      WHERE controller_id = ? AND flow_id = ?
     `);
 
     let inserted = 0;
@@ -2443,9 +2553,11 @@ export class HistoryStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const f of flows) {
-        const existing = checkStmt.get(f.flow_id);
+        const cid = f.controller_id || controllerId;
+        const existing = checkStmt.get(cid, f.flow_id);
         if (!existing) {
           insertStmt.run(
+            cid,
             f.flow_id,
             f.site_id,
             f.observed_at_utc,
@@ -2518,6 +2630,7 @@ export class HistoryStore {
             f.packets_tx,
             f.packets_tx,
             f.packets_tx,
+            cid,
             f.flow_id
           );
           updated += 1;
@@ -2538,12 +2651,12 @@ export class HistoryStore {
     }
 
     if (updateRollups && touchedHours.size > 0) {
-      refreshHourlyRollups(this.db, touchedHours);
+      refreshHourlyRollups(this.db, touchedHours, new Date().toISOString(), controllerId);
     }
     if (updateDomainVisibility && (inserted > 0 || updated > 0)) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
-        processFlowsIntoDomainVisibility(this.db, flows);
+        processFlowsIntoDomainVisibility(this.db, flows, { controllerId });
         this.db.exec("COMMIT");
       } catch (err) {
         try {
@@ -2553,18 +2666,18 @@ export class HistoryStore {
         }
         throw err;
       }
-      rebuildDomainAggregates(this.db);
+      rebuildDomainAggregates(this.db, { controllerId });
     }
     return { inserted, updated, skipped };
   }
 
-  syncDomainVisibility({ maxFlows = 5000 } = {}) {
-    return backfillDomainVisibilityBatch(this.db, { maxFlows });
+  syncDomainVisibility({ maxFlows = 5000, controllerId = "ctrl-primary" } = {}) {
+    return backfillDomainVisibilityBatch(this.db, { maxFlows, controllerId });
   }
 
-  extractPcapDomains() {
-    const res = extractPcapDomainObservations(this.db);
-    if (res.inserted > 0) rebuildDomainAggregates(this.db);
+  extractPcapDomains({ controllerId = "ctrl-primary" } = {}) {
+    const res = extractPcapDomainObservations(this.db, { controllerId });
+    if (res.inserted > 0) rebuildDomainAggregates(this.db, { controllerId });
     return res;
   }
 
@@ -2573,11 +2686,13 @@ export class HistoryStore {
   }
 
   promoteDomainRule(opts) {
+    const controllerId = opts?.controllerId || "ctrl-primary";
     const res = promoteVerifiedDomainRule(this.db, {
       ...opts,
+      controllerId,
       backfillFn: () => {
-        const updated = this.backfillDpiNames();
-        rebuildDomainAggregates(this.db);
+        const updated = this.backfillDpiNames(controllerId);
+        rebuildDomainAggregates(this.db, { controllerId });
         return updated;
       },
     });
@@ -2585,9 +2700,11 @@ export class HistoryStore {
   }
 
   _withFlowSite(opts = {}) {
+    const controllerId = opts.controllerId || "ctrl-primary";
     return {
       ...opts,
-      siteId: this.resolveFlowSiteFilter(opts.siteId) ?? "all",
+      controllerId,
+      siteId: this.resolveFlowSiteFilter(opts.siteId, controllerId) ?? "all",
     };
   }
 
@@ -2619,50 +2736,55 @@ export class HistoryStore {
     return queryUnknownTrafficFlows(this.db, this._withFlowSite(opts));
   }
 
-  queryDomainVisibilityDiagnostics(opts) {
-    return queryDomainVisibilityDiagnostics(this.db, opts);
+  queryDomainVisibilityDiagnostics(opts = {}) {
+    return queryDomainVisibilityDiagnostics(this.db, { controllerId: "ctrl-primary", ...opts });
   }
 
-  pruneHourlyRollups({ retentionDays = 90 } = {}) {
-    return pruneHourlyRollups(this.db, { retentionDays });
+  pruneHourlyRollups({ retentionDays = 90, controllerId } = {}) {
+    return pruneHourlyRollups(this.db, { retentionDays, controllerId });
   }
 
-  pruneTrafficFlows({ retentionDays = 7, maxRows = 250000 } = {}) {
+  pruneTrafficFlows({ retentionDays = 7, maxRows = 250000, controllerId = "ctrl-primary" } = {}) {
     let pruned = 0;
     const cutoff = new Date(Date.now() - retentionDays * 86400 * 1000).toISOString();
-    pruned += this.db.prepare("DELETE FROM traffic_flows WHERE observed_at_utc < ?").run(cutoff).changes;
+    pruned += this.db
+      .prepare("DELETE FROM traffic_flows WHERE controller_id = ? AND observed_at_utc < ?")
+      .run(controllerId, cutoff).changes;
 
-    const total = this.db.prepare("SELECT COUNT(*) AS c FROM traffic_flows").get().c;
+    const total = this.db
+      .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE controller_id = ?")
+      .get(controllerId).c;
     if (total > maxRows) {
       const excess = total - maxRows;
       pruned += this.db
         .prepare(
-          `DELETE FROM traffic_flows WHERE flow_id IN (
-             SELECT flow_id FROM traffic_flows ORDER BY observed_at_utc ASC LIMIT ?
+          `DELETE FROM traffic_flows WHERE controller_id = ? AND flow_id IN (
+             SELECT flow_id FROM traffic_flows WHERE controller_id = ? ORDER BY observed_at_utc ASC LIMIT ?
            )`
         )
-        .run(excess).changes;
+        .run(controllerId, controllerId, excess).changes;
     }
     return pruned;
   }
 
-  insertFlowStatsSnapshot({ observedAt, siteId, period, stats }) {
+  insertFlowStatsSnapshot({ observedAt, siteId, period, stats, controllerId = "ctrl-primary" }) {
     this.db
       .prepare(
-        `INSERT INTO traffic_flow_stats_snapshots (observed_at_utc, site_id, period, stats_json)
-         VALUES (?, ?, ?, ?)`
+        `INSERT INTO traffic_flow_stats_snapshots (controller_id, observed_at_utc, site_id, period, stats_json)
+         VALUES (?, ?, ?, ?, ?)`
       )
-      .run(observedAt, siteId, period, JSON.stringify(stats));
+      .run(controllerId, observedAt, siteId, period, JSON.stringify(stats));
   }
 
-  insertSubsystemHealthSamples(samples) {
+  insertSubsystemHealthSamples(samples, { controllerId = "ctrl-primary" } = {}) {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO subsystem_health_samples
-        (time, site_id, subsystem, status, rx_bytes_per_sec, tx_bytes_per_sec, num_user, num_guest, num_iot)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (controller_id, time, site_id, subsystem, status, rx_bytes_per_sec, tx_bytes_per_sec, num_user, num_guest, num_iot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const s of samples) {
       stmt.run(
+        s.controller_id || controllerId,
         s.time,
         s.site_id,
         s.subsystem,
@@ -2676,15 +2798,16 @@ export class HistoryStore {
     }
   }
 
-  insertSystemLogEvents(events) {
+  insertSystemLogEvents(events, { controllerId = "ctrl-primary" } = {}) {
     const stmt = this.db.prepare(`
       INSERT OR IGNORE INTO system_log_events
-        (event_id, site_id, occurred_at_utc, category, subcategory, event_type, severity, title, message, parameters_json)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (controller_id, event_id, site_id, occurred_at_utc, category, subcategory, event_type, severity, title, message, parameters_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     let inserted = 0;
     for (const e of events) {
       const info = stmt.run(
+        e.controller_id || controllerId,
         e.event_id,
         e.site_id,
         e.occurred_at_utc,
@@ -2701,11 +2824,13 @@ export class HistoryStore {
     return inserted;
   }
 
-  queryAlertRules() {
-    return this.db.prepare("SELECT * FROM alert_rules ORDER BY rule_id ASC").all();
+  queryAlertRules({ controllerId = "ctrl-primary" } = {}) {
+    return this.db
+      .prepare("SELECT * FROM alert_rules WHERE controller_id = ? ORDER BY rule_id ASC")
+      .all(controllerId);
   }
 
-  updateAlertRule({ rule_id, threshold_value, enabled, window_minutes, severity }) {
+  updateAlertRule({ rule_id, threshold_value, enabled, window_minutes, severity, controllerId = "ctrl-primary" }) {
     const nowIso = new Date().toISOString();
     const res = this.db
       .prepare(
@@ -2715,7 +2840,7 @@ export class HistoryStore {
              window_minutes = COALESCE(?, window_minutes),
              severity = COALESCE(?, severity),
              updated_at_utc = ?
-         WHERE rule_id = ?`
+         WHERE controller_id = ? AND rule_id = ?`
       )
       .run(
         threshold_value ?? null,
@@ -2723,36 +2848,38 @@ export class HistoryStore {
         window_minutes ?? null,
         severity ?? null,
         nowIso,
+        controllerId,
         rule_id
       );
     return res.changes > 0;
   }
 
-  upsertAlertEvent({ rule_id, site_id, severity, title, target, detail, observedAt }) {
+  upsertAlertEvent({ rule_id, site_id, severity, title, target, detail, observedAt, controllerId = "ctrl-primary" }) {
     const existing = this.db
       .prepare(
         `SELECT id FROM alert_events
-         WHERE rule_id = ? AND COALESCE(target, '') = COALESCE(?, '') AND status IN ('open', 'acknowledged')
+         WHERE controller_id = ? AND rule_id = ? AND COALESCE(target, '') = COALESCE(?, '') AND status IN ('open', 'acknowledged')
          LIMIT 1`
       )
-      .get(rule_id, target ?? "");
+      .get(controllerId, rule_id, target ?? "");
 
     if (existing) {
       this.db
         .prepare(
-          `UPDATE alert_events SET last_seen_utc = ?, severity = ?, title = ?, detail_json = ? WHERE id = ?`
+          `UPDATE alert_events SET last_seen_utc = ?, severity = ?, title = ?, detail_json = ? WHERE controller_id = ? AND id = ?`
         )
-        .run(observedAt, severity, title, detail ? JSON.stringify(detail) : null, existing.id);
+        .run(observedAt, severity, title, detail ? JSON.stringify(detail) : null, controllerId, existing.id);
       return { created: false, id: existing.id };
     }
 
     const res = this.db
       .prepare(
         `INSERT INTO alert_events
-           (rule_id, site_id, severity, title, target, detail_json, status, first_seen_utc, last_seen_utc)
-         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+           (controller_id, rule_id, site_id, severity, title, target, detail_json, status, first_seen_utc, last_seen_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`
       )
       .run(
+        controllerId,
         rule_id,
         site_id,
         severity,
@@ -2765,35 +2892,35 @@ export class HistoryStore {
     return { created: true, id: Number(res.lastInsertRowid) };
   }
 
-  resolveClearedAlerts({ rule_id, activeTargets, observedAt }) {
+  resolveClearedAlerts({ rule_id, activeTargets, observedAt, controllerId = "ctrl-primary" }) {
     const openRows = this.db
-      .prepare("SELECT id, target FROM alert_events WHERE rule_id = ? AND status = 'open'")
-      .all(rule_id);
+      .prepare("SELECT id, target FROM alert_events WHERE controller_id = ? AND rule_id = ? AND status = 'open'")
+      .all(controllerId, rule_id);
     const activeSet = new Set(activeTargets);
     for (const row of openRows) {
       if (!activeSet.has(row.target)) {
         this.db
-          .prepare("UPDATE alert_events SET status = 'resolved', last_seen_utc = ? WHERE id = ?")
-          .run(observedAt, row.id);
+          .prepare("UPDATE alert_events SET status = 'resolved', last_seen_utc = ? WHERE controller_id = ? AND id = ?")
+          .run(observedAt, controllerId, row.id);
       }
     }
   }
 
-  queryAlertEvents({ status, limit = 100 } = {}) {
-    const clauses = [];
-    const params = [];
+  queryAlertEvents({ status, limit = 100, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["e.controller_id = ?"];
+    const params = [controllerId];
     if (status) {
       clauses.push("e.status = ?");
       params.push(status);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     params.push(limit);
 
     return this.db
       .prepare(
         `SELECT e.*, r.name AS rule_name
          FROM alert_events e
-         LEFT JOIN alert_rules r ON r.rule_id = e.rule_id
+         LEFT JOIN alert_rules r ON r.controller_id = e.controller_id AND r.rule_id = e.rule_id
          ${where}
          ORDER BY
            CASE e.status WHEN 'open' THEN 0 WHEN 'acknowledged' THEN 1 ELSE 2 END,
@@ -2817,7 +2944,17 @@ export class HistoryStore {
       }));
   }
 
-  updateAlertEventStatus({ id, status, owner }) {
+  updateAlertEventStatus({ id, status, owner, controllerId }) {
+    if (controllerId) {
+      const res = this.db
+        .prepare(
+          `UPDATE alert_events
+           SET status = ?, owner = COALESCE(?, owner)
+           WHERE controller_id = ? AND id = ?`
+        )
+        .run(status, owner ?? null, controllerId, Number(id));
+      return res.changes > 0;
+    }
     const res = this.db
       .prepare(
         `UPDATE alert_events
@@ -2828,10 +2965,10 @@ export class HistoryStore {
     return res.changes > 0;
   }
 
-  startFlowSyncRun(startedAt = new Date().toISOString()) {
+  startFlowSyncRun(startedAt = new Date().toISOString(), controllerId = "ctrl-primary") {
     const res = this.db
-      .prepare("INSERT INTO flow_sync_runs (started_at_utc, status) VALUES (?, 'running')")
-      .run(startedAt);
+      .prepare("INSERT INTO flow_sync_runs (controller_id, started_at_utc, status) VALUES (?, ?, 'running')")
+      .run(controllerId, startedAt);
     return Number(res.lastInsertRowid);
   }
 
@@ -2877,9 +3014,10 @@ export class HistoryStore {
     search,
     limit = 100,
     offset = 0,
+    controllerId = "ctrl-primary",
   } = {}) {
-    const clauses = [];
-    const params = [];
+    const clauses = ["controller_id = ?"];
+    const params = [controllerId];
     if (from) {
       clauses.push("observed_at_utc >= ?");
       params.push(from);
@@ -2916,7 +3054,7 @@ export class HistoryStore {
       params.push(q, q, q, q, q, q);
     }
 
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     const total = this.db
       .prepare(`SELECT COUNT(*) AS c FROM traffic_flows ${where}`)
       .get(...params).c;
@@ -2930,8 +3068,8 @@ export class HistoryStore {
     return { total, rows };
   }
 
-  queryFlowTopTalkers({ from, to, siteId, direction = "both", limit = 25 } = {}) {
-    const params = [from, to];
+  queryFlowTopTalkers({ from, to, siteId, direction = "both", limit = 25, controllerId = "ctrl-primary" } = {}) {
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (siteId && siteId !== "all") {
       siteClause = " AND site_id = ?";
@@ -2959,7 +3097,8 @@ export class HistoryStore {
            0 AS counter_resets,
            COUNT(*) AS samples
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ?
+         WHERE controller_id = ?
+           AND observed_at_utc >= ? AND observed_at_utc <= ?
            AND client_mac IS NOT NULL${siteClause}
          GROUP BY client_mac
          ORDER BY ${orderExpr}
@@ -2968,9 +3107,9 @@ export class HistoryStore {
       .all(...params, limit);
   }
 
-  queryFlowApplications({ from, to, siteId, clientMac } = {}) {
-    const params = [from, to];
-    let filters = "observed_at_utc >= ? AND observed_at_utc <= ?";
+  queryFlowApplications({ from, to, siteId, clientMac, controllerId = "ctrl-primary" } = {}) {
+    const params = [controllerId, from, to];
+    let filters = "controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?";
     if (siteId && siteId !== "all") {
       filters += " AND site_id = ?";
       params.push(siteId);
@@ -3057,23 +3196,23 @@ export class HistoryStore {
     return { apps, categories, websites };
   }
 
-  queryLatestFlowStats(siteId) {
+  queryLatestFlowStats(siteId, controllerId = "ctrl-primary") {
     const row =
       siteId && siteId !== "all"
         ? this.db
             .prepare(
-              "SELECT * FROM traffic_flow_stats_snapshots WHERE site_id = ? ORDER BY observed_at_utc DESC LIMIT 1"
+              "SELECT * FROM traffic_flow_stats_snapshots WHERE controller_id = ? AND site_id = ? ORDER BY observed_at_utc DESC LIMIT 1"
             )
-            .get(siteId)
+            .get(controllerId, siteId)
         : this.db
             .prepare(
-              "SELECT * FROM traffic_flow_stats_snapshots ORDER BY observed_at_utc DESC LIMIT 1"
+              "SELECT * FROM traffic_flow_stats_snapshots WHERE controller_id = ? ORDER BY observed_at_utc DESC LIMIT 1"
             )
-            .get();
+            .get(controllerId);
 
     if (!row) return null;
     const raw = JSON.parse(row.stats_json);
-    const { apps, cats } = this.getDpiLookupMaps();
+    const { apps, cats } = this.getDpiLookupMaps(controllerId);
     return {
       observed_at_utc: row.observed_at_utc,
       period: row.period,
@@ -3093,23 +3232,25 @@ export class HistoryStore {
     };
   }
 
-  querySubsystemHealthLatest(siteId) {
-    const siteFilter = siteId && siteId !== "all" ? " WHERE site_id = ?" : "";
-    const params = siteId && siteId !== "all" ? [siteId] : [];
+  querySubsystemHealthLatest(siteId, controllerId = "ctrl-primary") {
+    const hasSite = siteId && siteId !== "all";
+    const siteFilter = hasSite ? " AND site_id = ?" : "";
+    const params = hasSite ? [controllerId, siteId] : [controllerId];
     const latestTime = this.db
-      .prepare(`SELECT MAX(time) AS t FROM subsystem_health_samples${siteFilter}`)
+      .prepare(`SELECT MAX(time) AS t FROM subsystem_health_samples WHERE controller_id = ?${siteFilter}`)
       .get(...params)?.t;
     if (!latestTime) return [];
+    const rowParams = hasSite ? [controllerId, latestTime, siteId] : [controllerId, latestTime];
     return this.db
       .prepare(
-        `SELECT * FROM subsystem_health_samples WHERE time = ?${siteId && siteId !== "all" ? " AND site_id = ?" : ""} ORDER BY subsystem ASC`
+        `SELECT * FROM subsystem_health_samples WHERE controller_id = ? AND time = ?${siteFilter} ORDER BY subsystem ASC`
       )
-      .all(latestTime, ...params);
+      .all(...rowParams);
   }
 
-  querySystemLog({ from, to, category, search, limit = 100 } = {}) {
-    const clauses = [];
-    const params = [];
+  querySystemLog({ from, to, category, search, limit = 100, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["controller_id = ?"];
+    const params = [controllerId];
     if (from) {
       clauses.push("occurred_at_utc >= ?");
       params.push(from);
@@ -3127,7 +3268,7 @@ export class HistoryStore {
       clauses.push("(title LIKE ? OR message LIKE ? OR event_type LIKE ?)");
       params.push(q, q, q);
     }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const where = `WHERE ${clauses.join(" AND ")}`;
     return this.db
       .prepare(
         `SELECT * FROM system_log_events ${where} ORDER BY occurred_at_utc DESC LIMIT ?`
@@ -3135,14 +3276,23 @@ export class HistoryStore {
       .all(...params, limit);
   }
 
-  queryFlowDiagnostics({ retentionDays = 7, maxRows = 250000, rollupRetentionDays = 90 } = {}) {
-    const totalFlows = this.db.prepare("SELECT COUNT(*) AS c FROM traffic_flows").get().c;
+  queryFlowDiagnostics({
+    retentionDays = 7,
+    maxRows = 250000,
+    rollupRetentionDays = 90,
+    controllerId = "ctrl-primary",
+  } = {}) {
+    const totalFlows = this.db
+      .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE controller_id = ?")
+      .get(controllerId).c;
     const blockedFlows = this.db
-      .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE action = 'blocked'")
-      .get().c;
+      .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE controller_id = ? AND action = 'blocked'")
+      .get(controllerId).c;
     const bounds = this.db
-      .prepare("SELECT MIN(observed_at_utc) AS oldest, MAX(observed_at_utc) AS newest FROM traffic_flows")
-      .get();
+      .prepare(
+        "SELECT MIN(observed_at_utc) AS oldest, MAX(observed_at_utc) AS newest FROM traffic_flows WHERE controller_id = ?"
+      )
+      .get(controllerId);
     const oldestFlowAt = bounds?.oldest ?? null;
     const newestFlowAt = bounds?.newest ?? null;
 
@@ -3153,8 +3303,8 @@ export class HistoryStore {
       const windowStartMs = Math.max(Date.parse(oldestFlowAt), Date.parse(since24h));
       const spanHours = Math.max(1, (Date.parse(newestFlowAt) - windowStartMs) / 3600_000);
       const countRecent = this.db
-        .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE observed_at_utc >= ?")
-        .get(new Date(windowStartMs).toISOString()).c;
+        .prepare("SELECT COUNT(*) AS c FROM traffic_flows WHERE controller_id = ? AND observed_at_utc >= ?")
+        .get(controllerId, new Date(windowStartMs).toISOString()).c;
       ingestRatePerHour = Number((countRecent / spanHours).toFixed(1));
       if (ingestRatePerHour > 0) {
         effectiveRetentionHours = Number(
@@ -3164,8 +3314,8 @@ export class HistoryStore {
     }
 
     const runs = this.db
-      .prepare("SELECT * FROM flow_sync_runs ORDER BY run_id DESC LIMIT 25")
-      .all()
+      .prepare("SELECT * FROM flow_sync_runs WHERE controller_id = ? ORDER BY run_id DESC LIMIT 25")
+      .all(controllerId)
       .map((r) => ({ ...r, errors: r.errors ? JSON.parse(r.errors) : null }));
     const latestPruned = runs.find((r) => (r.flows_pruned ?? 0) > 0)?.flows_pruned ?? 0;
     const prunedBy =
@@ -3177,11 +3327,13 @@ export class HistoryStore {
           : "none";
 
     const rollupStats = this.db
-      .prepare("SELECT COUNT(*) AS cnt, MIN(hour_utc) AS oldest FROM traffic_flow_rollups_hourly")
-      .get();
+      .prepare(
+        "SELECT COUNT(*) AS cnt, MIN(hour_utc) AS oldest FROM traffic_flow_rollups_hourly WHERE controller_id = ?"
+      )
+      .get(controllerId);
     const clientHourlyCount = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM client_traffic_hourly")
-      .get().cnt;
+      .prepare("SELECT COUNT(*) AS cnt FROM client_traffic_hourly WHERE controller_id = ?")
+      .get(controllerId).cnt;
 
     const refNowIso = newestFlowAt || new Date().toISOString();
     const covFromIso = new Date(Date.parse(refNowIso) - 24 * 3600_000).toISOString();
@@ -3190,14 +3342,18 @@ export class HistoryStore {
       to: refNowIso,
       siteId: "all",
       flowSiteId: null,
+      controllerId,
     });
 
-    const syslogCount = this.db.prepare("SELECT COUNT(*) AS c FROM system_log_events").get().c;
+    const syslogCount = this.db
+      .prepare("SELECT COUNT(*) AS c FROM system_log_events WHERE controller_id = ?")
+      .get(controllerId).c;
     const openAlerts = this.db
-      .prepare("SELECT COUNT(*) AS c FROM alert_events WHERE status = 'open'")
-      .get().c;
+      .prepare("SELECT COUNT(*) AS c FROM alert_events WHERE controller_id = ? AND status = 'open'")
+      .get(controllerId).c;
 
     return {
+      controller_id: controllerId,
       total_flows: totalFlows,
       blocked_flows: blockedFlows,
       flow_max_rows: maxRows,
@@ -3220,27 +3376,34 @@ export class HistoryStore {
 
   // ---- Phase 7: Packet Capture, Storage, Dashboard Rankings & Investigation ----
 
-  resolveFlowSiteFilter(siteId) {
+  resolveFlowSiteFilter(siteId, controllerId = "ctrl-primary") {
     if (!siteId || siteId === "all") return null;
     const direct = this.db
-      .prepare("SELECT 1 FROM traffic_flows WHERE site_id = ? LIMIT 1")
-      .get(siteId);
+      .prepare("SELECT 1 FROM traffic_flows WHERE controller_id = ? AND site_id = ? LIMIT 1")
+      .get(controllerId, siteId);
     if (direct) return siteId;
     const siteRow = this.db
-      .prepare("SELECT internal_reference FROM sites WHERE id = ? LIMIT 1")
-      .get(siteId);
+      .prepare("SELECT internal_reference FROM sites WHERE controller_id = ? AND id = ? LIMIT 1")
+      .get(controllerId, siteId);
     if (siteRow?.internal_reference) {
       const mapped = this.db
-        .prepare("SELECT 1 FROM traffic_flows WHERE site_id = ? LIMIT 1")
-        .get(siteRow.internal_reference);
+        .prepare("SELECT 1 FROM traffic_flows WHERE controller_id = ? AND site_id = ? LIMIT 1")
+        .get(controllerId, siteRow.internal_reference);
       if (mapped) return siteRow.internal_reference;
     }
     return siteId;
   }
 
-  queryDashboardTopApplications({ from, to, siteId, sortBy = "total_bytes", limit = 10 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const params = [from, to];
+  queryDashboardTopApplications({
+    from,
+    to,
+    siteId,
+    sortBy = "total_bytes",
+    limit = 10,
+    controllerId = "ctrl-primary",
+  } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND site_id = ?";
@@ -3252,7 +3415,7 @@ export class HistoryStore {
         `SELECT SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes,
                 COUNT(*) AS flow_count
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc < ?${siteClause}`
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?${siteClause}`
       )
       .get(...params);
 
@@ -3281,7 +3444,7 @@ export class HistoryStore {
            COUNT(DISTINCT client_mac) AS client_count,
            COUNT(*) AS flow_count
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc < ?${siteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?${siteClause}
          GROUP BY COALESCE(category_id, -1), COALESCE(app_id, -1)
          ORDER BY ${orderCol}, flow_count DESC
          LIMIT ?`
@@ -3310,9 +3473,16 @@ export class HistoryStore {
     };
   }
 
-  queryDashboardTopClients({ from, to, siteId, sortBy = "total_bytes", limit = 10 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const params = [from, to];
+  queryDashboardTopClients({
+    from,
+    to,
+    siteId,
+    sortBy = "total_bytes",
+    limit = 10,
+    controllerId = "ctrl-primary",
+  } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND tf.site_id = ?";
@@ -3324,7 +3494,7 @@ export class HistoryStore {
         `SELECT SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes,
                 COUNT(*) AS flow_count
          FROM traffic_flows tf
-         WHERE tf.observed_at_utc >= ? AND tf.observed_at_utc < ?${siteClause}`
+         WHERE tf.controller_id = ? AND tf.observed_at_utc >= ? AND tf.observed_at_utc < ?${siteClause}`
       )
       .get(...params);
 
@@ -3357,14 +3527,14 @@ export class HistoryStore {
            COUNT(*) AS flow_count
          FROM traffic_flows tf
          LEFT JOIN client_association ca
-           ON ca.mac = tf.client_mac AND ca.site_id = tf.site_id
+           ON ca.controller_id = tf.controller_id AND ca.mac = tf.client_mac AND ca.site_id = tf.site_id
          LEFT JOIN device_inventory ap
-           ON ap.mac = ca.ap_mac
+           ON ap.controller_id = ca.controller_id AND ap.mac = ca.ap_mac
          LEFT JOIN device_inventory sw
-           ON sw.mac = ca.switch_mac
+           ON sw.controller_id = ca.controller_id AND sw.mac = ca.switch_mac
          LEFT JOIN network_inventory ni
-           ON ni.network_id = ca.network_id
-         WHERE tf.observed_at_utc >= ? AND tf.observed_at_utc < ?
+           ON ni.controller_id = ca.controller_id AND ni.network_id = ca.network_id
+         WHERE tf.controller_id = ? AND tf.observed_at_utc >= ? AND tf.observed_at_utc < ?
            AND tf.client_mac IS NOT NULL${siteClause}
          GROUP BY tf.client_mac
          ORDER BY ${orderCol}, flow_count DESC
@@ -3448,12 +3618,13 @@ export class HistoryStore {
     to,
     interval = "30s",
     limit = 25,
+    controllerId = "ctrl-primary",
   }) {
     const bucket = this.resolveInvestigationBucket({ timestamp, from, to, interval });
     const safeLimit = Math.min(Math.max(1, Number(limit || 25)), 100);
 
-    const wanParams = [bucket.bucketStart, bucket.bucketEnd];
-    let wanFilter = "time >= ? AND time < ?";
+    const wanParams = [controllerId, bucket.bucketStart, bucket.bucketEnd];
+    let wanFilter = "controller_id = ? AND time >= ? AND time < ?";
     if (siteId && siteId !== "all") {
       wanFilter += " AND site_id = ?";
       wanParams.push(siteId);
@@ -3482,6 +3653,7 @@ export class HistoryStore {
       to: bucket.bucketEnd,
       siteId,
       limit: Math.min(safeLimit, 15),
+      controllerId,
     });
 
     const topClients = this.queryDashboardTopClients({
@@ -3489,10 +3661,11 @@ export class HistoryStore {
       to: bucket.bucketEnd,
       siteId,
       limit: Math.min(safeLimit, 15),
+      controllerId,
     });
 
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const flowParams = [bucket.bucketStart, bucket.bucketEnd];
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const flowParams = [controllerId, bucket.bucketStart, bucket.bucketEnd];
     let flowSiteClause = "";
     if (flowSiteId) {
       flowSiteClause = " AND site_id = ?";
@@ -3501,7 +3674,7 @@ export class HistoryStore {
     const relatedFlows = this.db
       .prepare(
         `SELECT * FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc < ?${flowSiteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc < ?${flowSiteClause}
          ORDER BY (COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) DESC, observed_at_utc DESC
          LIMIT ?`
       )
@@ -3511,6 +3684,7 @@ export class HistoryStore {
       from: bucket.bucketStart,
       to: bucket.bucketEnd,
       siteId,
+      controllerId,
     });
 
     const flowCadenceSec = 60;
@@ -3551,12 +3725,13 @@ export class HistoryStore {
   }
 
   upsertCaptureSource(src) {
+    const controllerId = src.controller_id || "ctrl-primary";
     this.db
       .prepare(
         `INSERT INTO packet_capture_sources
-           (source_id, name, source_type, host, status, capabilities_json, reason, last_probed_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(source_id) DO UPDATE SET
+           (controller_id, source_id, name, source_type, host, status, capabilities_json, reason, last_probed_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(controller_id, source_id) DO UPDATE SET
            name = excluded.name,
            source_type = excluded.source_type,
            host = excluded.host,
@@ -3566,6 +3741,7 @@ export class HistoryStore {
            last_probed_utc = excluded.last_probed_utc`
       )
       .run(
+        controllerId,
         src.source_id,
         src.name,
         src.source_type,
@@ -3577,11 +3753,21 @@ export class HistoryStore {
       );
   }
 
-  markInterruptedCaptureSessions(nowIso) {
-    const rows = this.db
-      .prepare("SELECT session_id FROM packet_capture_sessions WHERE status IN ('running', 'stopping')")
-      .all();
+  markInterruptedCaptureSessions(nowIso, controllerId = null) {
+    const whereCtrl = controllerId ? " AND controller_id = ?" : "";
+    const rows = controllerId
+      ? this.db
+          .prepare(
+            "SELECT session_id, controller_id FROM packet_capture_sessions WHERE status IN ('running', 'stopping') AND controller_id = ?"
+          )
+          .all(controllerId)
+      : this.db
+          .prepare(
+            "SELECT session_id, controller_id FROM packet_capture_sessions WHERE status IN ('running', 'stopping')"
+          )
+          .all();
     if (rows.length > 0) {
+      const params = controllerId ? [nowIso, nowIso, controllerId] : [nowIso, nowIso];
       this.db
         .prepare(
           `UPDATE packet_capture_sessions
@@ -3589,24 +3775,26 @@ export class HistoryStore {
                stopped_at_utc = COALESCE(stopped_at_utc, ?),
                error_message = COALESCE(error_message, 'Interrupted by backend restart'),
                updated_at_utc = ?
-           WHERE status IN ('running', 'stopping')`
+           WHERE status IN ('running', 'stopping')${whereCtrl}`
         )
-        .run(nowIso, nowIso);
+        .run(...params);
     }
     return rows;
   }
 
   insertCaptureSession(s) {
+    const controllerId = s.controller_id || "ctrl-primary";
     this.db
       .prepare(
         `INSERT INTO packet_capture_sessions
-           (session_id, site_id, source_id, interface_name, capture_filter, snaplen,
+           (controller_id, session_id, site_id, source_id, interface_name, capture_filter, snaplen,
             duration_limit_sec, max_packets, max_bytes, status, started_at_utc, stopped_at_utc,
             packets_captured, bytes_captured, dropped_packets, file_id, error_message,
             created_by, created_at_utc, updated_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        controllerId,
         s.session_id,
         s.site_id,
         s.source_id,
@@ -3657,15 +3845,17 @@ export class HistoryStore {
       .run(...params);
   }
 
-  findRunningSession(sourceId, interfaceName) {
+  findRunningSession(sourceId, interfaceName, controllerId = "ctrl-primary") {
     return this.db
       .prepare(
-        "SELECT * FROM packet_capture_sessions WHERE source_id = ? AND interface_name = ? AND status = 'running' LIMIT 1"
+        "SELECT * FROM packet_capture_sessions WHERE controller_id = ? AND source_id = ? AND interface_name = ? AND status = 'running' LIMIT 1"
       )
-      .get(sourceId, interfaceName);
+      .get(controllerId, sourceId, interfaceName);
   }
 
-  queryCaptureSession(sessionId) {
+  queryCaptureSession(sessionId, controllerId = null) {
+    const where = controllerId ? "WHERE s.session_id = ? AND s.controller_id = ?" : "WHERE s.session_id = ?";
+    const params = controllerId ? [sessionId, controllerId] : [sessionId];
     const row = this.db
       .prepare(
         `SELECT s.*, f.relative_name, f.format, f.size_bytes AS file_size_bytes,
@@ -3676,19 +3866,20 @@ export class HistoryStore {
          LEFT JOIN packet_processing_runs pr ON pr.run_id = (
            SELECT run_id FROM packet_processing_runs r WHERE r.session_id = s.session_id ORDER BY r.run_id DESC LIMIT 1
          )
-         WHERE s.session_id = ?`
+         ${where}`
       )
-      .get(sessionId);
+      .get(...params);
     return row || null;
   }
 
-  queryCaptureSessions({ siteId, limit = 50 } = {}) {
-    const params = [];
-    let where = "";
+  queryCaptureSessions({ siteId, limit = 50, controllerId = "ctrl-primary" } = {}) {
+    const clauses = ["s.controller_id = ?"];
+    const params = [controllerId];
     if (siteId && siteId !== "all") {
-      where = "WHERE s.site_id = ?";
+      clauses.push("s.site_id = ?");
       params.push(siteId);
     }
+    const where = `WHERE ${clauses.join(" AND ")}`;
     return this.db
       .prepare(
         `SELECT s.*, f.format, f.size_bytes AS file_size_bytes, f.deleted_at_utc,
@@ -3705,11 +3896,11 @@ export class HistoryStore {
       .all(...params, limit);
   }
 
-  queryOverlappingCaptures({ from, to, siteId } = {}) {
-    const params = [to, from];
+  queryOverlappingCaptures({ from, to, siteId, controllerId = "ctrl-primary" } = {}) {
+    const params = [controllerId, to, from];
     let siteClause = "";
     if (siteId && siteId !== "all") {
-      const mapped = this.resolveFlowSiteFilter(siteId);
+      const mapped = this.resolveFlowSiteFilter(siteId, controllerId);
       siteClause = " AND (s.site_id = ? OR s.site_id = ?)";
       params.push(siteId, mapped);
     }
@@ -3719,7 +3910,8 @@ export class HistoryStore {
                 s.packets_captured, s.bytes_captured, f.format, f.size_bytes AS file_size_bytes
          FROM packet_capture_sessions s
          LEFT JOIN packet_capture_files f ON f.file_id = s.file_id
-         WHERE s.started_at_utc IS NOT NULL
+         WHERE s.controller_id = ?
+           AND s.started_at_utc IS NOT NULL
            AND s.started_at_utc <= ?
            AND COALESCE(s.stopped_at_utc, s.updated_at_utc) >= ?
            ${siteClause}
@@ -3733,10 +3925,19 @@ export class HistoryStore {
     this.db
       .prepare(
         `INSERT INTO packet_capture_files
-           (file_id, session_id, relative_name, format, size_bytes, sha256, created_at_utc)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+           (controller_id, file_id, session_id, relative_name, format, size_bytes, sha256, created_at_utc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(f.file_id, f.session_id, f.relative_name, f.format, f.size_bytes, f.sha256 ?? null, f.created_at_utc);
+      .run(
+        f.controller_id || "ctrl-primary",
+        f.file_id,
+        f.session_id,
+        f.relative_name,
+        f.format,
+        f.size_bytes,
+        f.sha256 ?? null,
+        f.created_at_utc
+      );
   }
 
   updateCaptureFileSize(fileId, sizeBytes, sha256) {
@@ -3745,7 +3946,14 @@ export class HistoryStore {
       .run(sizeBytes, sha256 ?? null, fileId);
   }
 
-  queryCaptureFile(fileId) {
+  queryCaptureFile(fileId, controllerId = null) {
+    if (controllerId) {
+      return (
+        this.db
+          .prepare("SELECT * FROM packet_capture_files WHERE file_id = ? AND controller_id = ?")
+          .get(fileId, controllerId) || null
+      );
+    }
     return this.db.prepare("SELECT * FROM packet_capture_files WHERE file_id = ?").get(fileId) || null;
   }
 
@@ -3763,17 +3971,19 @@ export class HistoryStore {
       .run(deletedAt, fileId);
   }
 
-  deleteCaptureSession(sessionId) {
-    this.db.prepare("DELETE FROM packet_metadata WHERE session_id = ?").run(sessionId);
-    this.db.prepare("DELETE FROM packet_capture_stats WHERE session_id = ?").run(sessionId);
-    this.db.prepare("DELETE FROM packet_processing_runs WHERE session_id = ?").run(sessionId);
-    this.db.prepare("DELETE FROM packet_capture_sessions WHERE session_id = ?").run(sessionId);
+  deleteCaptureSession(sessionId, controllerId = null) {
+    const suffix = controllerId ? " AND controller_id = ?" : "";
+    const params = controllerId ? [sessionId, controllerId] : [sessionId];
+    this.db.prepare(`DELETE FROM packet_metadata WHERE session_id = ?${suffix}`).run(...params);
+    this.db.prepare(`DELETE FROM packet_capture_stats WHERE session_id = ?${suffix}`).run(...params);
+    this.db.prepare(`DELETE FROM packet_processing_runs WHERE session_id = ?${suffix}`).run(...params);
+    this.db.prepare(`DELETE FROM packet_capture_sessions WHERE session_id = ?${suffix}`).run(...params);
   }
 
   queryDeletableSessionsBefore(cutoffIso) {
     return this.db
       .prepare(
-        `SELECT s.session_id, f.active_downloads, f.size_bytes
+        `SELECT s.session_id, s.controller_id, f.active_downloads, f.size_bytes
          FROM packet_capture_sessions s
          LEFT JOIN packet_capture_files f ON f.file_id = s.file_id
          WHERE s.created_at_utc < ? AND s.status NOT IN ('running', 'stopping')`
@@ -3784,7 +3994,7 @@ export class HistoryStore {
   queryOldestDeletableSessions(limit = 50) {
     return this.db
       .prepare(
-        `SELECT s.session_id, f.active_downloads, COALESCE(f.size_bytes, 0) AS size_bytes
+        `SELECT s.session_id, s.controller_id, f.active_downloads, COALESCE(f.size_bytes, 0) AS size_bytes
          FROM packet_capture_sessions s
          LEFT JOIN packet_capture_files f ON f.file_id = s.file_id
          WHERE s.status NOT IN ('running', 'stopping') AND f.deleted_at_utc IS NULL
@@ -3802,14 +4012,30 @@ export class HistoryStore {
     );
   }
 
-  insertCaptureStat({ sessionId, recordedAt, packetsCaptured, bytesCaptured, droppedPackets, parseStatus }) {
+  insertCaptureStat({
+    sessionId,
+    recordedAt,
+    packetsCaptured,
+    bytesCaptured,
+    droppedPackets,
+    parseStatus,
+    controllerId = "ctrl-primary",
+  }) {
     this.db
       .prepare(
         `INSERT INTO packet_capture_stats
-           (session_id, recorded_at_utc, packets_captured, bytes_captured, dropped_packets, parse_status)
-         VALUES (?, ?, ?, ?, ?, ?)`
+           (controller_id, session_id, recorded_at_utc, packets_captured, bytes_captured, dropped_packets, parse_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(sessionId, recordedAt, packetsCaptured ?? null, bytesCaptured ?? null, droppedPackets ?? null, parseStatus ?? null);
+      .run(
+        controllerId,
+        sessionId,
+        recordedAt,
+        packetsCaptured ?? null,
+        bytesCaptured ?? null,
+        droppedPackets ?? null,
+        parseStatus ?? null
+      );
   }
 
   queryCaptureStats(sessionId) {
@@ -3822,12 +4048,12 @@ export class HistoryStore {
     return { latest: latest || null, processing_runs: runs };
   }
 
-  startPacketProcessingRun(sessionId, startedAt) {
+  startPacketProcessingRun(sessionId, startedAt, controllerId = "ctrl-primary") {
     const info = this.db
       .prepare(
-        "INSERT INTO packet_processing_runs (session_id, started_at_utc, status) VALUES (?, ?, 'running')"
+        "INSERT INTO packet_processing_runs (controller_id, session_id, started_at_utc, status) VALUES (?, ?, ?, 'running')"
       )
-      .run(sessionId, startedAt);
+      .run(controllerId, sessionId, startedAt);
     return Number(info.lastInsertRowid);
   }
 
@@ -3839,17 +4065,18 @@ export class HistoryStore {
       .run(finishedAt, status, packetsIndexed, errors, runId);
   }
 
-  replaceSessionPackets(sessionId, packets) {
+  replaceSessionPackets(sessionId, packets, controllerId = "ctrl-primary") {
     this.db.prepare("DELETE FROM packet_metadata WHERE session_id = ?").run(sessionId);
     const stmt = this.db.prepare(
       `INSERT INTO packet_metadata
-         (packet_id, session_id, frame_no, timestamp_utc, src_ip, dst_ip, src_port, dst_port,
+         (controller_id, packet_id, session_id, frame_no, timestamp_utc, src_ip, dst_ip, src_port, dst_port,
           protocol, length_bytes, orig_length_bytes, truncated, vlan_id, info, layers_json,
           byte_offset, captured_len)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const p of packets) {
       stmt.run(
+        controllerId,
         `${sessionId}-f${p.frame_no}`,
         sessionId,
         p.frame_no,
@@ -3874,10 +4101,14 @@ export class HistoryStore {
 
   querySessionPackets(
     sessionId,
-    { protocol, srcIp, dstIp, port, search, sortBy = "frame_no", sortDir = "asc", limit = 100, offset = 0 } = {}
+    { protocol, srcIp, dstIp, port, search, sortBy = "frame_no", sortDir = "asc", limit = 100, offset = 0, controllerId } = {}
   ) {
     const clauses = ["session_id = ?"];
     const params = [sessionId];
+    if (controllerId) {
+      clauses.push("controller_id = ?");
+      params.push(controllerId);
+    }
 
     if (protocol) {
       clauses.push("UPPER(protocol) = UPPER(?)");
@@ -3929,10 +4160,14 @@ export class HistoryStore {
     };
   }
 
-  queryPacketDetail(sessionId, packetId) {
-    const row = this.db
-      .prepare("SELECT * FROM packet_metadata WHERE session_id = ? AND packet_id = ?")
-      .get(sessionId, packetId);
+  queryPacketDetail(sessionId, packetId, controllerId = null) {
+    const row = controllerId
+      ? this.db
+          .prepare("SELECT * FROM packet_metadata WHERE controller_id = ? AND session_id = ? AND packet_id = ?")
+          .get(controllerId, sessionId, packetId)
+      : this.db
+          .prepare("SELECT * FROM packet_metadata WHERE session_id = ? AND packet_id = ?")
+          .get(sessionId, packetId);
     if (!row) return null;
     return {
       ...row,
@@ -3941,19 +4176,29 @@ export class HistoryStore {
     };
   }
 
-  logPacketAudit({ sessionId = null, action, actor, detail = null, createdAt }) {
+  logPacketAudit({ sessionId = null, action, actor, detail = null, createdAt, controllerId = "ctrl-primary" }) {
     this.db
       .prepare(
-        "INSERT INTO packet_audit_events (session_id, action, actor, detail, created_at_utc) VALUES (?, ?, ?, ?, ?)"
+        "INSERT INTO packet_audit_events (controller_id, session_id, action, actor, detail, created_at_utc) VALUES (?, ?, ?, ?, ?, ?)"
       )
-      .run(sessionId, action, actor, detail, createdAt);
+      .run(controllerId, sessionId, action, actor, detail, createdAt);
   }
 
-  queryPacketAuditEvents({ sessionId, limit = 100 } = {}) {
+  queryPacketAuditEvents({ sessionId, limit = 100, controllerId } = {}) {
+    if (sessionId && controllerId) {
+      return this.db
+        .prepare("SELECT * FROM packet_audit_events WHERE controller_id = ? AND session_id = ? ORDER BY audit_id DESC LIMIT ?")
+        .all(controllerId, sessionId, limit);
+    }
     if (sessionId) {
       return this.db
         .prepare("SELECT * FROM packet_audit_events WHERE session_id = ? ORDER BY audit_id DESC LIMIT ?")
         .all(sessionId, limit);
+    }
+    if (controllerId) {
+      return this.db
+        .prepare("SELECT * FROM packet_audit_events WHERE controller_id = ? ORDER BY audit_id DESC LIMIT ?")
+        .all(controllerId, limit);
     }
     return this.db
       .prepare("SELECT * FROM packet_audit_events ORDER BY audit_id DESC LIMIT ?")
@@ -3962,10 +4207,10 @@ export class HistoryStore {
 
   // ---- Phase 8: Security Posture, Conversations, Protocols, DNS/TLS, Reports & Governance ----
 
-  startSecuritySyncRun(startedAt) {
+  startSecuritySyncRun(startedAt, controllerId = "ctrl-primary") {
     const info = this.db
-      .prepare("INSERT INTO security_sync_runs (started_at_utc, status) VALUES (?, 'running')")
-      .run(startedAt);
+      .prepare("INSERT INTO security_sync_runs (controller_id, started_at_utc, status) VALUES (?, ?, 'running')")
+      .run(controllerId, startedAt);
     return Number(info.lastInsertRowid);
   }
 
@@ -3977,14 +4222,14 @@ export class HistoryStore {
       .run(finishedAt, status, policiesUpserted, errors ? JSON.stringify(errors) : null, runId);
   }
 
-  upsertFirewallPolicies(policies) {
+  upsertFirewallPolicies(policies, controllerId = "ctrl-primary") {
     const stmt = this.db.prepare(`
       INSERT INTO firewall_policies
-        (policy_id, site_id, name, action, enabled, predefined, rule_index, ip_version,
+        (controller_id, policy_id, site_id, name, action, enabled, predefined, rule_index, ip_version,
          protocol, connection_state_type, logging, src_zone_id, src_target, dst_zone_id,
          dst_target, schedule_mode, raw_json, updated_at_utc)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(policy_id) DO UPDATE SET
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(controller_id, policy_id) DO UPDATE SET
         site_id = excluded.site_id,
         name = excluded.name,
         action = excluded.action,
@@ -4005,6 +4250,7 @@ export class HistoryStore {
     `);
     for (const p of policies) {
       stmt.run(
+        p.controller_id || controllerId,
         p.policy_id,
         p.site_id,
         p.name,
@@ -4028,17 +4274,17 @@ export class HistoryStore {
     return policies.length;
   }
 
-  querySecurityPosture({ from, to, siteId, actionFilter, search, limit = 200 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const flowParams = [from, to];
+  querySecurityPosture({ from, to, siteId, actionFilter, search, limit = 200, controllerId = "ctrl-primary" } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const flowParams = [controllerId, from, to];
     let flowSiteClause = "";
     if (flowSiteId) {
       flowSiteClause = " AND site_id = ?";
       flowParams.push(flowSiteId);
     }
 
-    const polClauses = [];
-    const polParams = [];
+    const polClauses = ["controller_id = ?"];
+    const polParams = [controllerId];
     if (flowSiteId) {
       polClauses.push("site_id = ?");
       polParams.push(flowSiteId);
@@ -4052,7 +4298,7 @@ export class HistoryStore {
       polClauses.push("(name LIKE ? OR protocol LIKE ? OR src_target LIKE ? OR dst_target LIKE ?)");
       polParams.push(q, q, q, q);
     }
-    const polWhere = polClauses.length > 0 ? `WHERE ${polClauses.join(" AND ")}` : "";
+    const polWhere = `WHERE ${polClauses.join(" AND ")}`;
 
     const policies = this.db
       .prepare(
@@ -4074,16 +4320,17 @@ export class HistoryStore {
            SUM(CASE WHEN predefined = 0 THEN 1 ELSE 0 END) AS custom_policies,
            SUM(CASE WHEN UPPER(action) IN ('BLOCK', 'REJECT', 'DROP') THEN 1 ELSE 0 END) AS block_policies,
            SUM(CASE WHEN logging = 1 THEN 1 ELSE 0 END) AS logging_enabled
-         FROM firewall_policies`
+         FROM firewall_policies
+         WHERE controller_id = ?`
       )
-      .get();
+      .get(controllerId);
 
     const blockedSummary = this.db
       .prepare(
         `SELECT COUNT(*) AS blocked_flows,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS blocked_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}`
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}`
       )
       .get(...flowParams);
 
@@ -4094,7 +4341,7 @@ export class HistoryStore {
                 COUNT(DISTINCT client_mac) AS client_count,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}
          GROUP BY COALESCE(policy_name, 'Implicit / Unspecified Policy')
          ORDER BY flow_count DESC
          LIMIT 25`
@@ -4111,7 +4358,7 @@ export class HistoryStore {
                 COUNT(*) AS flow_count,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${flowSiteClause}
          GROUP BY COALESCE(dst_domain, dst_ip, 'Unknown')
          ORDER BY flow_count DESC
          LIMIT 25`
@@ -4126,7 +4373,7 @@ export class HistoryStore {
                 COUNT(*) AS flow_count,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked' AND client_mac IS NOT NULL${flowSiteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked' AND client_mac IS NOT NULL${flowSiteClause}
          GROUP BY client_mac
          ORDER BY flow_count DESC
          LIMIT 25`
@@ -4136,20 +4383,22 @@ export class HistoryStore {
     const securityEvents = this.db
       .prepare(
         `SELECT * FROM system_log_events
-         WHERE occurred_at_utc >= ? AND occurred_at_utc <= ?
+         WHERE controller_id = ? AND occurred_at_utc >= ? AND occurred_at_utc <= ?
            AND (category IN ('SECURITY', 'INTERNET', 'ADMIN_ACTIVITY') OR severity IN ('critical', 'high', 'medium'))
          ORDER BY occurred_at_utc DESC
          LIMIT 100`
       )
-      .all(from, to);
+      .all(controllerId, from, to);
 
     const openAlerts = Number(
-      this.db.prepare("SELECT COUNT(*) AS c FROM alert_events WHERE status = 'open'").get().c
+      this.db
+        .prepare("SELECT COUNT(*) AS c FROM alert_events WHERE controller_id = ? AND status = 'open'")
+        .get(controllerId).c
     );
 
     const lastSync = this.db
-      .prepare("SELECT * FROM security_sync_runs ORDER BY run_id DESC LIMIT 1")
-      .get();
+      .prepare("SELECT * FROM security_sync_runs WHERE controller_id = ? ORDER BY run_id DESC LIMIT 1")
+      .get(controllerId);
 
     return {
       summary: {
@@ -4172,9 +4421,9 @@ export class HistoryStore {
     };
   }
 
-  queryProtocolBreakdown({ from, to, siteId, limit = 50 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const params = [from, to];
+  queryProtocolBreakdown({ from, to, siteId, limit = 50, controllerId = "ctrl-primary" } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND site_id = ?";
@@ -4186,7 +4435,7 @@ export class HistoryStore {
         `SELECT SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes,
                 COUNT(*) AS flow_count
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}`
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}`
       )
       .get(...params);
 
@@ -4204,7 +4453,7 @@ export class HistoryStore {
            SUM(COALESCE(tx_bytes, 0)) AS tx_bytes,
            SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}
          GROUP BY UPPER(COALESCE(protocol, 'UNKNOWN')), COALESCE(service, 'Unclassified'), dst_port
          ORDER BY total_bytes DESC, flow_count DESC
          LIMIT ?`
@@ -4217,7 +4466,7 @@ export class HistoryStore {
                 COUNT(*) AS flow_count,
                 SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS total_bytes
          FROM traffic_flows
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}
+         WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteClause}
          GROUP BY UPPER(COALESCE(protocol, 'UNKNOWN'))
          ORDER BY total_bytes DESC, flow_count DESC`
       )
@@ -4239,11 +4488,11 @@ export class HistoryStore {
     };
   }
 
-  queryDnsTlsMetadata({ from, to, siteId, search, limit = 100 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const flowParams = [from, to];
+  queryDnsTlsMetadata({ from, to, siteId, search, limit = 100, controllerId = "ctrl-primary" } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const flowParams = [controllerId, from, to];
     let flowFilters =
-      "observed_at_utc >= ? AND observed_at_utc <= ? AND (dst_domain IS NOT NULL OR dst_port IN (53, 443, 853))";
+      "controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND (dst_domain IS NOT NULL OR dst_port IN (53, 443, 853))";
     if (flowSiteId) {
       flowFilters += " AND site_id = ?";
       flowParams.push(flowSiteId);
@@ -4278,8 +4527,8 @@ export class HistoryStore {
       )
       .all(...flowParams, limit);
 
-    const pktFilters = ["(UPPER(protocol) IN ('DNS', 'MDNS') OR UPPER(protocol) LIKE 'TLS%')"];
-    const pktParams = [];
+    const pktFilters = ["controller_id = ?", "(UPPER(protocol) IN ('DNS', 'MDNS') OR UPPER(protocol) LIKE 'TLS%')"];
+    const pktParams = [controllerId];
     if (search) {
       const q = `%${search.trim()}%`;
       pktFilters.push("(info LIKE ? OR src_ip LIKE ? OR dst_ip LIKE ?)");
@@ -4307,9 +4556,9 @@ export class HistoryStore {
     };
   }
 
-  queryConversations({ from, to, siteId, limit = 100 } = {}) {
-    const flowSiteId = this.resolveFlowSiteFilter(siteId);
-    const params = [from, to];
+  queryConversations({ from, to, siteId, limit = 100, controllerId = "ctrl-primary" } = {}) {
+    const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+    const params = [controllerId, from, to];
     let siteClause = "";
     if (flowSiteId) {
       siteClause = " AND tf.site_id = ?";
@@ -4341,14 +4590,15 @@ export class HistoryStore {
            ca.vlan_id,
            EXISTS(
              SELECT 1 FROM packet_capture_sessions pcs
-             WHERE pcs.started_at_utc IS NOT NULL
+             WHERE pcs.controller_id = tf.controller_id
+               AND pcs.started_at_utc IS NOT NULL
                AND pcs.started_at_utc <= tf.observed_at_utc
                AND COALESCE(pcs.stopped_at_utc, pcs.updated_at_utc) >= tf.observed_at_utc
            ) AS has_pcap
          FROM traffic_flows tf
          LEFT JOIN client_association ca
-           ON ca.mac = tf.client_mac AND ca.site_id = tf.site_id
-         WHERE tf.observed_at_utc >= ? AND tf.observed_at_utc <= ?${siteClause}
+           ON ca.controller_id = tf.controller_id AND ca.mac = tf.client_mac AND ca.site_id = tf.site_id
+         WHERE tf.controller_id = ? AND tf.observed_at_utc >= ? AND tf.observed_at_utc <= ?${siteClause}
          ORDER BY (COALESCE(tf.rx_bytes, 0) + COALESCE(tf.tx_bytes, 0)) DESC, tf.observed_at_utc DESC
          LIMIT ?`
       )
@@ -4382,9 +4632,9 @@ export class HistoryStore {
     }));
   }
 
-  queryReportDataset({ type, from, to, siteId, limit = 500 } = {}) {
+  queryReportDataset({ type, from, to, siteId, limit = 500, controllerId = "ctrl-primary" } = {}) {
     if (type === "device_inventory") {
-      const devices = this.queryInventoryDevices({ siteId: "all" });
+      const devices = this.queryInventoryDevices({ siteId: "all", controllerId });
       return {
         columns: [
           { key: "name", label: "Device Name" },
@@ -4401,7 +4651,7 @@ export class HistoryStore {
     }
 
     if (type === "top_traffic") {
-      const apps = this.queryDashboardTopApplications({ from, to, siteId, limit: Math.min(limit, 100) });
+      const apps = this.queryDashboardTopApplications({ from, to, siteId, limit: Math.min(limit, 100), controllerId });
       return {
         columns: [
           { key: "rank", label: "Rank" },
@@ -4419,7 +4669,7 @@ export class HistoryStore {
     }
 
     if (type === "top_clients") {
-      const clients = this.queryDashboardTopClients({ from, to, siteId, limit: Math.min(limit, 100) });
+      const clients = this.queryDashboardTopClients({ from, to, siteId, limit: Math.min(limit, 100), controllerId });
       return {
         columns: [
           { key: "rank", label: "Rank" },
@@ -4437,8 +4687,8 @@ export class HistoryStore {
     }
 
     if (type === "security_blocked") {
-      const flowSiteId = this.resolveFlowSiteFilter(siteId);
-      const params = [from, to];
+      const flowSiteId = this.resolveFlowSiteFilter(siteId, controllerId);
+      const params = [controllerId, from, to];
       const siteClause = flowSiteId ? " AND site_id = ?" : "";
       if (flowSiteId) params.push(flowSiteId);
       const rows = this.db
@@ -4446,7 +4696,7 @@ export class HistoryStore {
           `SELECT observed_at_utc, client_name, client_ip, dst_domain, dst_ip, dst_port,
                   protocol, app_name, policy_name, dst_region, rx_bytes, tx_bytes
            FROM traffic_flows
-           WHERE observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${siteClause}
+           WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ? AND action = 'blocked'${siteClause}
            ORDER BY observed_at_utc DESC
            LIMIT ?`
         )
@@ -4471,7 +4721,7 @@ export class HistoryStore {
     }
 
     if (type === "firewall_policies") {
-      const posture = this.querySecurityPosture({ from, to, siteId, limit });
+      const posture = this.querySecurityPosture({ from, to, siteId, limit, controllerId });
       return {
         columns: [
           { key: "rule_index", label: "Index" },
@@ -4489,7 +4739,7 @@ export class HistoryStore {
     }
 
     // Default: wan_summary
-    const wanRows = this.queryWanHistory({ from, to, siteId, bucketSeconds: 300 });
+    const wanRows = this.queryWanHistory({ from, to, siteId, bucketSeconds: 300, controllerId });
     return {
       columns: [
         { key: "timestamp", label: "Timestamp (UTC)" },
@@ -4503,7 +4753,7 @@ export class HistoryStore {
     };
   }
 
-  queryAdminOverview({ collector, inventorySync, flowSync, packetCapture } = {}) {
+  queryAdminOverview({ collector, inventorySync, flowSync, packetCapture, controllerId } = {}) {
     const tables = [
       "sites",
       "devices",
@@ -4521,7 +4771,13 @@ export class HistoryStore {
     ];
     const tableCounts = {};
     for (const t of tables) {
-      tableCounts[t] = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c);
+      if (controllerId) {
+        tableCounts[t] = Number(
+          this.db.prepare(`SELECT COUNT(*) AS c FROM ${t} WHERE controller_id = ?`).get(controllerId).c
+        );
+      } else {
+        tableCounts[t] = Number(this.db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c);
+      }
     }
 
     let dbSizeBytes = null;
@@ -4530,11 +4786,15 @@ export class HistoryStore {
     }
 
     const captureBytes = this.queryTotalCaptureFileBytes();
-    const auditEvents = this.queryPacketAuditEvents({ limit: 50 });
+    const auditEvents = this.queryPacketAuditEvents({ limit: 50, controllerId });
+    const managedDevices = this.registry.listDevices({ includeDisabled: true });
 
     return {
+      controller_id: controllerId || null,
       db_size_bytes: dbSizeBytes,
       capture_storage_bytes: captureBytes,
+      managed_devices_count: managedDevices.length,
+      managed_devices_enabled: managedDevices.filter((d) => d.enabled).length,
       table_counts: tableCounts,
       collectors: [
         {

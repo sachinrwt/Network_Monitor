@@ -19,7 +19,7 @@ const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 const TABLE_PAGE_SIZE = 15;
 
 export function ApplicationsPage() {
-  const { siteId } = useGlobalFilters();
+  const { siteId, managedDeviceId } = useGlobalFilters();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedAppQuery = (searchParams.get("app") || searchParams.get("search") || "").trim();
@@ -32,8 +32,9 @@ export function ApplicationsPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const query = useQuery({
-    queryKey: ["traffic-applications", range, siteId, catalogSearch],
+    queryKey: ["traffic-applications", managedDeviceId, range, siteId, catalogSearch],
     queryFn: () => apiClient.getApplicationTraffic(range, siteId, catalogSearch),
+    enabled: Boolean(managedDeviceId),
   });
 
   const promoteMut = useMutation({

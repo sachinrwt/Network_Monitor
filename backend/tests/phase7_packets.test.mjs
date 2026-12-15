@@ -461,7 +461,8 @@ test("PacketCaptureManager manages lifecycle, RBAC, download lock, dashboard Top
     try {
       const invRes = await (
         await fetch(
-          `${base}/api/v1/investigation/traffic?siteId=site-1&timestamp=${encodeURIComponent("2026-12-09T10:00:15.000Z")}&interval=30s`
+          `${base}/api/v1/investigation/traffic?siteId=site-1&timestamp=${encodeURIComponent("2026-12-09T10:00:15.000Z")}&interval=30s`,
+          { headers: { "X-User-Role": "administrator" } }
         )
       ).json();
       assert.equal(invRes.data.bucket_start, "2026-12-09T10:00:00.000Z");
@@ -477,7 +478,8 @@ test("PacketCaptureManager manages lifecycle, RBAC, download lock, dashboard Top
 
       const topAppsRes = await (
         await fetch(
-          `${base}/api/v1/dashboard/top-applications?siteId=site-1&from=2026-12-09T09:59:00.000Z&to=2026-12-09T10:05:00.000Z`
+          `${base}/api/v1/dashboard/top-applications?siteId=site-1&from=2026-12-09T09:59:00.000Z&to=2026-12-09T10:05:00.000Z`,
+          { headers: { "X-User-Role": "administrator" } }
         )
       ).json();
       assert.equal(topAppsRes.data.items.length, 2);

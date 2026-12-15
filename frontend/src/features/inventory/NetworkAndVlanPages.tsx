@@ -3,13 +3,16 @@ import { useQuery } from "@tanstack/react-query";
 import { PageHeader } from "@/components/layout/AppShell";
 import { PageTabs } from "@/components/layout/PageTabs";
 import { DataQualityBanner, StatusBadge } from "@/components/status/StatusBadges";
+import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
 import { VLAN_SECTION_TABS } from "@/lib/navigation";
 
 export function NetworkInventoryPage() {
+  const { managedDeviceId } = useGlobalFilters();
   const query = useQuery({
-    queryKey: ["inventory-networks"],
+    queryKey: ["inventory-networks", managedDeviceId],
     queryFn: () => apiClient.getInventoryNetworks("all"),
+    enabled: Boolean(managedDeviceId),
   });
   const rows = query.data?.data ?? [];
 
@@ -66,9 +69,11 @@ export function NetworkInventoryPage() {
 }
 
 export function VlanPage() {
+  const { managedDeviceId } = useGlobalFilters();
   const query = useQuery({
-    queryKey: ["inventory-vlans"],
+    queryKey: ["inventory-vlans", managedDeviceId],
     queryFn: () => apiClient.getInventoryVlans("all"),
+    enabled: Boolean(managedDeviceId),
   });
   const rows = query.data?.data ?? [];
 

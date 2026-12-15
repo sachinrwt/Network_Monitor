@@ -16,9 +16,9 @@ const SORT_ALLOWLIST = {
   domain: "a.domain",
 };
 
-export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
+export function queryWebsitesSummary(db, { from, to, siteId = "all", controllerId = "ctrl-primary" } = {}) {
   const siteFilter = siteId && siteId !== "all" ? " AND site_id = ?" : "";
-  const obsParams = [from, to];
+  const obsParams = [controllerId, from, to];
   if (siteFilter) obsParams.push(siteId);
 
   const domainCounts = db
@@ -29,7 +29,8 @@ export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
          COUNT(DISTINCT CASE WHEN evidence_type = 'DNS_OBSERVED' THEN normalized_domain END) AS all_dns_domains,
          COUNT(DISTINCT COALESCE(client_id, client_mac, src_ip)) AS distinct_clients
        FROM domain_observations
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?
+       WHERE controller_id = ?
+         AND observed_at_utc >= ? AND observed_at_utc <= ?
          AND normalized_domain != 'ambiguous'${siteFilter}`
     )
     .get(...obsParams);
@@ -39,7 +40,8 @@ export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
       `SELECT COUNT(*) AS c FROM (
          SELECT normalized_domain
          FROM domain_observations
-         WHERE observed_at_utc >= ? AND observed_at_utc <= ?
+         WHERE controller_id = ?
+           AND observed_at_utc >= ? AND observed_at_utc <= ?
            AND normalized_domain != 'ambiguous'${siteFilter}
          GROUP BY normalized_domain
          HAVING SUM(CASE WHEN evidence_type IN ('FLOW_CONFIRMED', 'TLS_SNI_OBSERVED', 'HTTP_HOST_OBSERVED') THEN 1 ELSE 0 END) = 0
@@ -49,17 +51,18 @@ export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
     .get(...obsParams);
 
   const customRules = db
-    .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-    .all();
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1")
+    .all(controllerId);
 
   const aggSiteFilter = siteId && siteId !== "all" ? " AND site_id = ?" : "";
-  const aggParams = [from, to];
+  const aggParams = [controllerId, from, to];
   if (aggSiteFilter) aggParams.push(siteId);
   const domRowsForRules = db
     .prepare(
       `SELECT DISTINCT domain, app_id, app_name
        FROM domain_aggregates
-       WHERE last_seen_utc >= ? AND first_seen_utc <= ?${aggSiteFilter}`
+       WHERE controller_id = ?
+         AND last_seen_utc >= ? AND first_seen_utc <= ?${aggSiteFilter}`
     )
     .all(...aggParams);
 
@@ -83,7 +86,8 @@ export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
          SUM(COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0)) AS eligible_bytes,
          SUM(CASE WHEN dst_domain IS NOT NULL AND dst_domain != '' THEN COALESCE(rx_bytes, 0) + COALESCE(tx_bytes, 0) ELSE 0 END) AS direct_domain_bytes
        FROM traffic_flows
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?
+       WHERE controller_id = ?
+         AND observed_at_utc >= ? AND observed_at_utc <= ?
          AND dst_ip IS NOT NULL AND dst_ip != ''${siteFilter}`
     )
     .get(...obsParams);
@@ -96,7 +100,8 @@ export function queryWebsitesSummary(db, { from, to, siteId = "all" } = {}) {
          SUM(CASE WHEN reason_code = '${UNKNOWN_REASONS.AMBIGUOUS_DOMAIN_MATCH}' THEN 1 ELSE 0 END) AS ambiguous_flows,
          SUM(CASE WHEN reason_code = '${UNKNOWN_REASONS.ENCRYPTED_OR_UNOBSERVED}' THEN 1 ELSE 0 END) AS encrypted_unobserved_flows
        FROM unknown_flow_classifications
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}`
+       WHERE controller_id = ?
+         AND observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}`
     )
     .get(...obsParams);
 
@@ -133,6 +138,7 @@ export function queryWebsitesList(
     from,
     to,
     siteId = "all",
+    controllerId = "ctrl-primary",
     search = "",
     client = "",
     vlan = "",
@@ -156,12 +162,17 @@ export function queryWebsitesList(
   const useObservationsFilter = Boolean(client || vlan || (from && to));
 
   const customRules = db
-    .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-    .all();
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1")
+    .all(controllerId);
 
   if (useObservationsFilter) {
-    const clauses = ["do.observed_at_utc >= ?", "do.observed_at_utc <= ?", "do.normalized_domain != 'ambiguous'"];
-    const params = [from, to];
+    const clauses = [
+      "do.controller_id = ?",
+      "do.observed_at_utc >= ?",
+      "do.observed_at_utc <= ?",
+      "do.normalized_domain != 'ambiguous'",
+    ];
+    const params = [controllerId, from, to];
 
     if (siteId && siteId !== "all") {
       clauses.push("do.site_id = ?");
@@ -213,7 +224,7 @@ export function queryWebsitesList(
            GROUP_CONCAT(DISTINCT do.confidence) AS confidences_csv
          FROM domain_observations do
          LEFT JOIN domain_aggregates da
-           ON da.domain = do.normalized_domain AND da.site_id = do.site_id
+           ON da.controller_id = do.controller_id AND da.domain = do.normalized_domain AND da.site_id = do.site_id
          WHERE ${where}
          GROUP BY do.normalized_domain`
       )
@@ -231,8 +242,8 @@ export function queryWebsitesList(
   }
 
   // Fallback direct scan over domain_aggregates
-  const clauses = ["1=1"];
-  const params = [];
+  const clauses = ["a.controller_id = ?"];
+  const params = [controllerId];
   if (siteId && siteId !== "all") {
     clauses.push("a.site_id = ?");
     params.push(siteId);
@@ -379,12 +390,14 @@ function sortAggRows(rows, sortBy, sortDir) {
   });
 }
 
-function loadClientHostnameMap(db) {
+function loadClientHostnameMap(db, controllerId = "ctrl-primary") {
   const bySiteMac = new Map();
   const byMac = new Map();
   for (const row of db
-    .prepare("SELECT site_id, LOWER(mac) AS mac, hostname FROM client_association WHERE hostname IS NOT NULL AND hostname != ''")
-    .all()) {
+    .prepare(
+      "SELECT site_id, LOWER(mac) AS mac, hostname FROM client_association WHERE controller_id = ? AND hostname IS NOT NULL AND hostname != ''"
+    )
+    .all(controllerId)) {
     if (!row.mac) continue;
     bySiteMac.set(`${row.site_id || "default"}|${row.mac}`, row.hostname);
     if (!byMac.has(row.mac)) byMac.set(row.mac, row.hostname);
@@ -398,19 +411,20 @@ function loadClientHostnameMap(db) {
   };
 }
 
-export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", includeClients = false } = {}) {
+export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", controllerId = "ctrl-primary", includeClients = false } = {}) {
   const normDom = normalizeDomain(rawDomain);
   if (!normDom) return null;
 
   const siteFilter = siteId && siteId !== "all" ? " AND do.site_id = ?" : "";
-  const params = [normDom, from, to];
+  const params = [controllerId, normDom, from, to];
   if (siteFilter) params.push(siteId);
 
   const observations = db
     .prepare(
       `SELECT do.*
        FROM domain_observations do
-       WHERE do.normalized_domain = ?
+       WHERE do.controller_id = ?
+         AND do.normalized_domain = ?
          AND do.observed_at_utc >= ?
          AND do.observed_at_utc <= ?${siteFilter}
        ORDER BY do.observed_at_utc DESC
@@ -421,23 +435,24 @@ export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", in
   const aggRow = db
     .prepare(
       `SELECT * FROM domain_aggregates
-       WHERE domain = ?${siteId && siteId !== "all" ? " AND site_id = ?" : ""}
+       WHERE controller_id = ? AND domain = ?${siteId && siteId !== "all" ? " AND site_id = ?" : ""}
        ORDER BY updated_at_utc DESC LIMIT 1`
     )
-    .get(...(siteId && siteId !== "all" ? [normDom, siteId] : [normDom]));
+    .get(...(siteId && siteId !== "all" ? [controllerId, normDom, siteId] : [controllerId, normDom]));
 
   if (!aggRow && observations.length === 0) return null;
 
   const customRules = db
-    .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-    .all();
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1")
+    .all(controllerId);
   const matchedRule = matchCustomAppRule(normDom, customRules);
 
   const endpointIps = db
     .prepare(
       `SELECT dst_ip, COUNT(*) AS observations, MAX(observed_at_utc) AS last_seen_utc
        FROM domain_observations
-       WHERE normalized_domain = ?
+       WHERE controller_id = ?
+         AND normalized_domain = ?
          AND dst_ip IS NOT NULL AND dst_ip != ''
          AND observed_at_utc >= ? AND observed_at_utc <= ?${siteId && siteId !== "all" ? " AND site_id = ?" : ""}
        GROUP BY dst_ip
@@ -457,7 +472,7 @@ export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", in
     }
   }
 
-  const hostnameMap = includeClients ? loadClientHostnameMap(db) : null;
+  const hostnameMap = includeClients ? loadClientHostnameMap(db, controllerId) : null;
   const timeline = observations.map((o) => {
     const resolvedHostname = includeClients
       ? hostnameMap.get(o.site_id, o.client_mac) || o.client_id
@@ -485,7 +500,7 @@ export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", in
   });
 
   const clients = includeClients
-    ? queryWebsiteClients(db, normDom, { from, to, siteId, page: 1, pageSize: 25 }).rows
+    ? queryWebsiteClients(db, normDom, { from, to, siteId, controllerId, page: 1, pageSize: 25 }).rows
     : null;
 
   return {
@@ -528,7 +543,7 @@ export function queryWebsiteDetail(db, rawDomain, { from, to, siteId = "all", in
   };
 }
 
-export function queryWebsiteClients(db, rawDomain, { from, to, siteId = "all", page = 1, pageSize = 25 } = {}) {
+export function queryWebsiteClients(db, rawDomain, { from, to, siteId = "all", controllerId = "ctrl-primary", page = 1, pageSize = 25 } = {}) {
   const normDom = normalizeDomain(rawDomain);
   if (!normDom) return { total: 0, page: 1, page_size: 25, rows: [] };
   const cleanPage = Math.max(1, Number(page) || 1);
@@ -536,10 +551,10 @@ export function queryWebsiteClients(db, rawDomain, { from, to, siteId = "all", p
   const offset = (cleanPage - 1) * cleanPageSize;
 
   const siteFilter = siteId && siteId !== "all" ? " AND do.site_id = ?" : "";
-  const params = [normDom, from, to];
+  const params = [controllerId, normDom, from, to];
   if (siteFilter) params.push(siteId);
 
-  const hostnameMap = loadClientHostnameMap(db);
+  const hostnameMap = loadClientHostnameMap(db, controllerId);
   const all = db
     .prepare(
       `SELECT
@@ -560,7 +575,8 @@ export function queryWebsiteClients(db, rawDomain, { from, to, siteId = "all", p
          MAX(do.confidence) AS confidence,
          MAX(do.evidence_type) AS strongest_evidence
        FROM domain_observations do
-       WHERE do.normalized_domain = ?
+       WHERE do.controller_id = ?
+         AND do.normalized_domain = ?
          AND do.observed_at_utc >= ?
          AND do.observed_at_utc <= ?${siteFilter}
        GROUP BY COALESCE(do.client_id, do.client_mac, do.src_ip, 'unknown')
@@ -584,7 +600,7 @@ export function queryWebsiteClients(db, rawDomain, { from, to, siteId = "all", p
 export function queryClientWebsites(
   db,
   rawClientId,
-  { from, to, siteId = "all", evidenceType = "", classification = "", page = 1, pageSize = 25 } = {}
+  { from, to, siteId = "all", controllerId = "ctrl-primary", evidenceType = "", classification = "", page = 1, pageSize = 25 } = {}
 ) {
   const cleanPage = Math.max(1, Number(page) || 1);
   const cleanPageSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
@@ -598,20 +614,21 @@ export function queryClientWebsites(
     .prepare(
       `SELECT client_id, mac, hostname, vlan_id, network_id
        FROM client_association
-       WHERE LOWER(client_id) = ? OR LOWER(mac) = ?
+       WHERE controller_id = ? AND (LOWER(client_id) = ? OR LOWER(mac) = ?)
        LIMIT 1`
     )
-    .get(clientNeedle, clientNeedle);
+    .get(controllerId, clientNeedle, clientNeedle);
 
   const canonicalMac = (clientRow?.mac || clientNeedle).toLowerCase();
   const siteFilter = siteId && siteId !== "all" ? " AND do.site_id = ?" : "";
   const clauses = [
+    "do.controller_id = ?",
     "(LOWER(do.client_id) = ? OR LOWER(do.client_mac) = ?)",
     "do.observed_at_utc >= ?",
     "do.observed_at_utc <= ?",
     "do.normalized_domain != 'ambiguous'",
   ];
-  const params = [clientNeedle, canonicalMac, from, to];
+  const params = [controllerId, clientNeedle, canonicalMac, from, to];
   if (siteFilter) {
     clauses.push("do.site_id = ?");
     params.push(siteId);
@@ -622,8 +639,8 @@ export function queryClientWebsites(
   }
 
   const customRules = db
-    .prepare("SELECT * FROM custom_application_rules WHERE enabled = 1")
-    .all();
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? AND enabled = 1")
+    .all(controllerId);
 
   const grouped = db
     .prepare(
@@ -647,7 +664,7 @@ export function queryClientWebsites(
          GROUP_CONCAT(DISTINCT do.confidence) AS confidences_csv
        FROM domain_observations do
        LEFT JOIN domain_aggregates da
-         ON da.domain = do.normalized_domain AND da.site_id = do.site_id
+         ON da.controller_id = do.controller_id AND da.domain = do.normalized_domain AND da.site_id = do.site_id
        WHERE ${clauses.join(" AND ")}
        GROUP BY do.normalized_domain
        ORDER BY last_seen_utc DESC`
@@ -674,9 +691,9 @@ export function queryClientWebsites(
   };
 }
 
-export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", includeClients = false } = {}) {
+export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", controllerId = "ctrl-primary", includeClients = false } = {}) {
   const siteFilter = siteId && siteId !== "all" ? " AND site_id = ?" : "";
-  const params = [from, to];
+  const params = [controllerId, from, to];
   if (siteFilter) params.push(siteId);
 
   const reasons = db
@@ -688,7 +705,7 @@ export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", inclu
          SUM(tx_bytes) AS tx_bytes,
          SUM(rx_bytes + tx_bytes) AS total_bytes
        FROM unknown_flow_classifications
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
+       WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
        GROUP BY reason_code
        ORDER BY flow_count DESC`
     )
@@ -706,7 +723,7 @@ export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", inclu
          SUM(rx_bytes + tx_bytes) AS total_bytes,
          SUM(CASE WHEN normalized_domain IS NOT NULL THEN 1 ELSE 0 END) AS with_domain
        FROM unknown_flow_classifications
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
+       WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
        GROUP BY dst_port, protocol
        ORDER BY total_bytes DESC
        LIMIT 10`
@@ -717,7 +734,7 @@ export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", inclu
     .prepare(
       `SELECT app_id, MAX(app_name) AS app_name, COUNT(*) AS flow_count, SUM(rx_bytes + tx_bytes) AS total_bytes
        FROM unknown_flow_classifications
-       WHERE observed_at_utc >= ? AND observed_at_utc <= ?
+       WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?
          AND reason_code = '${UNKNOWN_REASONS.UNKNOWN_DPI_SIGNATURE}'${siteFilter}
        GROUP BY app_id
        ORDER BY total_bytes DESC
@@ -736,7 +753,7 @@ export function queryUnknownTrafficSummary(db, { from, to, siteId = "all", inclu
              SUM(rx_bytes + tx_bytes) AS total_bytes,
              SUM(CASE WHEN normalized_domain IS NOT NULL THEN 1 ELSE 0 END) AS with_domain
            FROM unknown_flow_classifications
-           WHERE observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
+           WHERE controller_id = ? AND observed_at_utc >= ? AND observed_at_utc <= ?${siteFilter}
            GROUP BY COALESCE(client_id, 'unattributed')
            ORDER BY total_bytes DESC
            LIMIT 10`
@@ -766,6 +783,7 @@ export function queryUnknownTrafficFlows(
     from,
     to,
     siteId = "all",
+    controllerId = "ctrl-primary",
     reason = "",
     search = "",
     port = "",
@@ -780,8 +798,8 @@ export function queryUnknownTrafficFlows(
   const cleanPageSize = Math.min(100, Math.max(1, Number(pageSize) || 25));
   const offset = (cleanPage - 1) * cleanPageSize;
 
-  const clauses = ["observed_at_utc >= ?", "observed_at_utc <= ?"];
-  const params = [from, to];
+  const clauses = ["controller_id = ?", "observed_at_utc >= ?", "observed_at_utc <= ?"];
+  const params = [controllerId, from, to];
 
   if (siteId && siteId !== "all") {
     clauses.push("site_id = ?");
@@ -852,9 +870,11 @@ export function queryUnknownTrafficFlows(
 
 export function promoteVerifiedDomainRule(
   db,
-  { domain, appName, categoryName = "Custom Applications", actor = "operator", reason = "", confirmMedium = false, backfillFn }
+  { domain, appName, categoryName = "Custom Applications", controllerId = "ctrl-primary", actor = "operator", reason = "", confirmMedium = false, backfillFn }
 ) {
-  const existingRules = db.prepare("SELECT * FROM custom_application_rules ORDER BY app_id ASC").all();
+  const existingRules = db
+    .prepare("SELECT * FROM custom_application_rules WHERE controller_id = ? ORDER BY app_id ASC")
+    .all(controllerId);
   const conflictCheck = detectCustomAppRuleConflicts(domain, existingRules);
   if (!conflictCheck.valid) {
     const err = new Error("Invalid domain pattern: provide a valid domain without scheme or URL path.");
@@ -876,11 +896,11 @@ export function promoteVerifiedDomainRule(
     .prepare(
       `SELECT confidence, is_ambiguous, strongest_evidence
        FROM domain_aggregates
-       WHERE domain = ?
+       WHERE controller_id = ? AND domain = ?
        ORDER BY updated_at_utc DESC
        LIMIT 1`
     )
-    .get(normDom.replace(/^\*\./, ""));
+    .get(controllerId, normDom.replace(/^\*\./, ""));
 
   if (agg) {
     if (agg.is_ambiguous) {
@@ -908,17 +928,19 @@ export function promoteVerifiedDomainRule(
 
   const cleanApp = String(appName || normDom).trim().slice(0, 80);
   const cleanCat = String(categoryName || "Custom Applications").trim().slice(0, 64);
-  const maxRow = db.prepare("SELECT MAX(app_id) AS m FROM custom_application_rules").get();
+  const maxRow = db
+    .prepare("SELECT MAX(app_id) AS m FROM custom_application_rules WHERE controller_id = ?")
+    .get(controllerId);
   const appId = Math.max(9001, Number(maxRow?.m ?? 9000) + 1);
   const nowIso = new Date().toISOString();
 
   const insertInfo = db
     .prepare(
       `INSERT INTO custom_application_rules
-         (domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
-       VALUES (?, ?, ?, 900, ?, 1, ?)`
+         (controller_id, domain_pattern, app_id, app_name, category_id, category_name, enabled, created_at_utc)
+       VALUES (?, ?, ?, ?, 900, ?, 1, ?)`
     )
-    .run(normDom, appId, cleanApp, cleanCat, nowIso);
+    .run(controllerId, normDom, appId, cleanApp, cleanCat, nowIso);
 
   const createdRule = db
     .prepare("SELECT * FROM custom_application_rules WHERE rule_id = ?")
@@ -927,9 +949,10 @@ export function promoteVerifiedDomainRule(
   // Append-only governance audit entry
   db.prepare(
     `INSERT INTO rule_audit_log
-       (actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
-     VALUES (?, 'rule_promoted', ?, NULL, ?, ?, ?)`
+       (controller_id, actor, action, domain_pattern, before_json, after_json, reason, created_at_utc)
+     VALUES (?, ?, 'rule_promoted', ?, NULL, ?, ?, ?)`
   ).run(
+    controllerId,
     String(actor || "operator").slice(0, 64),
     normDom,
     JSON.stringify({
@@ -954,64 +977,70 @@ export function promoteVerifiedDomainRule(
   };
 }
 
-export function queryDomainVisibilityDiagnostics(db, { dnsIngestor = null, packetCapture = null } = {}) {
-  const obsCount = Number(db.prepare("SELECT COUNT(*) AS c FROM domain_observations").get()?.c ?? 0);
-  const aggCount = Number(db.prepare("SELECT COUNT(*) AS c FROM domain_aggregates").get()?.c ?? 0);
-  const unkCount = Number(db.prepare("SELECT COUNT(*) AS c FROM unknown_flow_classifications").get()?.c ?? 0);
-  const ipHistCount = Number(db.prepare("SELECT COUNT(*) AS c FROM client_ip_history").get()?.c ?? 0);
-  const ruleAuditCount = Number(db.prepare("SELECT COUNT(*) AS c FROM rule_audit_log").get()?.c ?? 0);
+export function queryDomainVisibilityDiagnostics(
+  db,
+  { controllerId = "ctrl-primary", dnsIngestor = null, packetCapture = null } = {}
+) {
+  const obsCount = Number(db.prepare("SELECT COUNT(*) AS c FROM domain_observations WHERE controller_id = ?").get(controllerId)?.c ?? 0);
+  const aggCount = Number(db.prepare("SELECT COUNT(*) AS c FROM domain_aggregates WHERE controller_id = ?").get(controllerId)?.c ?? 0);
+  const unkCount = Number(db.prepare("SELECT COUNT(*) AS c FROM unknown_flow_classifications WHERE controller_id = ?").get(controllerId)?.c ?? 0);
+  const ipHistCount = Number(db.prepare("SELECT COUNT(*) AS c FROM client_ip_history WHERE controller_id = ?").get(controllerId)?.c ?? 0);
+  const ruleAuditCount = Number(db.prepare("SELECT COUNT(*) AS c FROM rule_audit_log WHERE controller_id = ?").get(controllerId)?.c ?? 0);
 
   const obsBreakdown = db
     .prepare(
       `SELECT evidence_type, COUNT(*) AS count
        FROM domain_observations
+       WHERE controller_id = ?
        GROUP BY evidence_type`
     )
-    .all();
+    .all(controllerId);
 
   const unmatchedDnsCount = Number(
     db
       .prepare(
         `SELECT COUNT(*) AS c
          FROM domain_observations d
-         WHERE d.evidence_type = 'DNS_OBSERVED'
+         WHERE d.controller_id = ?
+           AND d.evidence_type = 'DNS_OBSERVED'
            AND NOT EXISTS (
              SELECT 1 FROM domain_observations f
-             WHERE f.normalized_domain = d.normalized_domain
+             WHERE f.controller_id = d.controller_id
+               AND f.normalized_domain = d.normalized_domain
                AND f.evidence_type IN ('FLOW_CONFIRMED', 'TLS_SNI_OBSERVED', 'HTTP_HOST_OBSERVED')
            )`
       )
-      .get()?.c ?? 0
+      .get(controllerId)?.c ?? 0
   );
 
   const ambiguousCount = Number(
     db
       .prepare(
         `SELECT COUNT(*) AS c FROM unknown_flow_classifications
-         WHERE reason_code = '${UNKNOWN_REASONS.AMBIGUOUS_DOMAIN_MATCH}'`
+         WHERE controller_id = ? AND reason_code = '${UNKNOWN_REASONS.AMBIGUOUS_DOMAIN_MATCH}'`
       )
-      .get()?.c ?? 0
+      .get(controllerId)?.c ?? 0
   );
   const ipMissCount = Number(
     db
       .prepare(
         `SELECT COUNT(*) AS c FROM unknown_flow_classifications
-         WHERE reason_code = '${UNKNOWN_REASONS.INSUFFICIENT_CLIENT_ATTRIBUTION}'`
+         WHERE controller_id = ? AND reason_code = '${UNKNOWN_REASONS.INSUFFICIENT_CLIENT_ATTRIBUTION}'`
       )
-      .get()?.c ?? 0
+      .get(controllerId)?.c ?? 0
   );
 
   const dnsRuns = db
-    .prepare("SELECT * FROM dns_ingestion_runs ORDER BY started_at_utc DESC LIMIT 10")
-    .all();
+    .prepare("SELECT * FROM dns_ingestion_runs WHERE controller_id = ? ORDER BY started_at_utc DESC LIMIT 10")
+    .all(controllerId);
 
-  const pcapSessions = Number(db.prepare("SELECT COUNT(*) AS c FROM packet_capture_sessions").get()?.c ?? 0);
+  const pcapSessions = Number(db.prepare("SELECT COUNT(*) AS c FROM packet_capture_sessions WHERE controller_id = ?").get(controllerId)?.c ?? 0);
   const pcapMeta = Number(
     db
       .prepare(
-        "SELECT COUNT(*) AS c FROM packet_metadata WHERE UPPER(protocol) IN ('DNS','HTTP') OR UPPER(protocol) LIKE 'TLS%'"
+        "SELECT COUNT(*) AS c FROM packet_metadata WHERE controller_id = ? AND (UPPER(protocol) IN ('DNS','HTTP') OR UPPER(protocol) LIKE 'TLS%')"
       )
-      .get()?.c ?? 0
+      .get(controllerId)?.c ?? 0
   );
 
   return {

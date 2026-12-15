@@ -248,16 +248,17 @@ test("InventorySyncManager is idempotent, tracks AP/VLAN moves, and preserves ne
     const srv = http.createServer(handler);
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${srv.address().port}`;
+    const authHeaders = { "X-User-Role": "administrator" };
     try {
-      const summary = await (await fetch(`${base}/api/v1/inventory/summary`)).json();
+      const summary = await (await fetch(`${base}/api/v1/inventory/summary`, { headers: authHeaders })).json();
       assert.equal(summary.data.devices.total, 3);
       assert.equal(summary.data.vlans, 1);
 
-      const topo = await (await fetch(`${base}/api/v1/inventory/topology`)).json();
+      const topo = await (await fetch(`${base}/api/v1/inventory/topology`, { headers: authHeaders })).json();
       assert.equal(topo.data.roots.length, 1);
       assert.equal(topo.data.roots[0].children.length, 2);
 
-      const detail = await (await fetch(`${base}/api/v1/inventory/devices/gw-1`)).json();
+      const detail = await (await fetch(`${base}/api/v1/inventory/devices/gw-1`, { headers: authHeaders })).json();
       assert.equal(detail.data.ports.length, 1);
     } finally {
       srv.close();

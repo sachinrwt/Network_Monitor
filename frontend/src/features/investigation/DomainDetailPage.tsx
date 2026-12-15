@@ -18,7 +18,7 @@ import { canViewTopUsageUsers } from "@/lib/permissions";
 export function DomainDetailPage() {
   const { domain = "" } = useParams<{ domain: string }>();
   const decodedDomain = decodeURIComponent(domain);
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const canSeeClients = canViewTopUsageUsers(user.role);
@@ -30,9 +30,9 @@ export function DomainDetailPage() {
   const [confirmMedium, setConfirmMedium] = useState(false);
 
   const query = useQuery({
-    queryKey: ["website-detail", decodedDomain, siteId, user.role],
+    queryKey: ["website-detail", managedDeviceId, decodedDomain, siteId, user.role],
     queryFn: () => apiClient.getWebsiteDetail(decodedDomain, { range: "7d", siteId }),
-    enabled: Boolean(decodedDomain),
+    enabled: Boolean(managedDeviceId) && Boolean(decodedDomain),
   });
 
   const promoteMut = useMutation({
@@ -45,8 +45,8 @@ export function DomainDetailPage() {
         confirm_medium: confirmMedium,
       }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["website-detail", decodedDomain] });
-      void queryClient.invalidateQueries({ queryKey: ["websites-list"] });
+      void queryClient.invalidateQueries({ queryKey: ["website-detail", managedDeviceId, decodedDomain] });
+      void queryClient.invalidateQueries({ queryKey: ["websites-list", managedDeviceId] });
       setPromoteOpen(false);
     },
   });

@@ -1,7 +1,7 @@
 import type { RefObject } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Bell, Menu, Moon, Sun } from "lucide-react";
+import { Bell, Menu, Moon, Server, Sun } from "lucide-react";
 import { DataFreshnessBadge, StatusBadge } from "@/components/status/StatusBadges";
 import { useGlobalFilters } from "@/hooks/useGlobalFilters";
 import { apiClient } from "@/lib/api-client";
@@ -27,25 +27,43 @@ export function TopBar({
   onOpenMobileNav?: () => void;
   menuButtonRef?: RefObject<HTMLButtonElement>;
 } = {}) {
-  const { range, setRange, siteId, setSiteId, useUtc, setUseUtc, darkMode, setDarkMode } =
-    useGlobalFilters();
-  const { user, setRole } = useAuth();
+  const {
+    range,
+    setRange,
+    siteId,
+    setSiteId,
+    useUtc,
+    setUseUtc,
+    darkMode,
+    setDarkMode,
+    managedDeviceId,
+    setManagedDeviceId,
+    enabledDevices,
+    selectedDevice,
+    managedDevicesLoading,
+    managedDevicesError,
+    isSwitchingDevice,
+  } = useGlobalFilters();
+  const { user, can, setRole } = useAuth();
 
   const sitesQuery = useQuery({
-    queryKey: ["sites"],
+    queryKey: ["sites", managedDeviceId],
     queryFn: () => apiClient.getSites(),
+    enabled: Boolean(managedDeviceId),
     staleTime: 60_000,
   });
 
   const overviewQuery = useQuery({
-    queryKey: ["overview", range, siteId],
+    queryKey: ["overview", managedDeviceId, range, siteId],
     queryFn: () => apiClient.getOverview(range, siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: range === "live" ? 5_000 : 30_000,
   });
 
   const alertsQuery = useQuery({
-    queryKey: ["alerts"],
+    queryKey: ["alerts", managedDeviceId],
     queryFn: () => apiClient.getAlerts(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 15_000,
   });
 
@@ -98,6 +116,67 @@ export function TopBar({
               {opt.label}
             </button>
           ))}
+        </div>
+
+        <div className="flex items-center gap-1.5 rounded-md border border-[#D0D5DD] bg-[#F8FAFC] px-2 py-0.5 dark:border-slate-700 dark:bg-slate-950">
+          <Server
+            className={`h-3.5 w-3.5 shrink-0 ${
+              selectedDevice?.connection_status === "healthy"
+                ? "text-emerald-600 dark:text-emerald-400"
+                : selectedDevice?.connection_status === "degraded"
+                  ? "text-amber-500"
+                  : selectedDevice?.connection_status === "unreachable" ||
+                      selectedDevice?.connection_status === "auth_failed"
+                    ? "text-rose-600"
+                    : "text-slate-400"
+            }`}
+          />
+          <select
+            aria-label="Managed UniFi Controller"
+            value={managedDeviceId ?? ""}
+            disabled={managedDevicesLoading || isSwitchingDevice || enabledDevices.length === 0}
+            onChange={(e) => {
+              if (e.target.value) void setManagedDeviceId(e.target.value);
+            }}
+            className="max-w-[240px] truncate bg-transparent py-0.5 text-xs font-semibold text-[#172B4D] focus:outline-none disabled:opacity-60 dark:text-slate-100"
+          >
+            {enabledDevices.length === 0 ? (
+              <option value="">
+                {managedDevicesLoading
+                  ? "Loading controllers…"
+                  : managedDevicesError
+                    ? "Controllers unavailable"
+                    : "No enabled controller"}
+              </option>
+            ) : (
+              enabledDevices.map((dev) => {
+                let hostLabel = dev.base_url;
+                try {
+                  hostLabel = new URL(dev.base_url).hostname;
+                } catch {
+                  // fallback raw url
+                }
+                const statusTag =
+                  dev.connection_status && dev.connection_status !== "healthy"
+                    ? ` · ${dev.connection_status}`
+                    : "";
+                return (
+                  <option key={dev.id} value={dev.id}>
+                    {dev.name} ({hostLabel}{statusTag})
+                  </option>
+                );
+              })
+            )}
+          </select>
+          {can("manage_devices") ? (
+            <Link
+              to="/admin/devices"
+              title="Manage UniFi controllers"
+              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-[#155EEF] hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950"
+            >
+              Manage
+            </Link>
+          ) : null}
         </div>
 
         <select

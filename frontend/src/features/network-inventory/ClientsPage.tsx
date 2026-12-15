@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
@@ -24,13 +24,18 @@ const DETAIL_TABS = [
 ] as const;
 
 export function ClientsPage() {
-  const { siteId, useUtc } = useGlobalFilters();
+  const { siteId, useUtc, managedDeviceId } = useGlobalFilters();
   const [selected, setSelected] = useState<NetworkClient | null>(null);
   const [activeTab, setActiveTab] = useState<(typeof DETAIL_TABS)[number]>("Summary");
 
+  useEffect(() => {
+    setSelected(null);
+  }, [managedDeviceId]);
+
   const query = useQuery({
-    queryKey: ["clients", siteId],
+    queryKey: ["clients", managedDeviceId, siteId],
     queryFn: () => apiClient.getClients(siteId),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 20_000,
   });
 

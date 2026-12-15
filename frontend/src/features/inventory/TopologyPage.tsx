@@ -149,12 +149,13 @@ function TopologyGraphView({
 }
 
 export function TopologyPage() {
-  const { darkMode } = useGlobalFilters();
+  const { darkMode, managedDeviceId } = useGlobalFilters();
   const [mode, setMode] = useState<"tree" | "graph">("tree");
 
   const query = useQuery({
-    queryKey: ["inventory-topology"],
+    queryKey: ["inventory-topology", managedDeviceId],
     queryFn: () => apiClient.getInventoryTopology("all"),
+    enabled: Boolean(managedDeviceId),
   });
 
   if (query.isError) {

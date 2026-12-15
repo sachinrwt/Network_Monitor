@@ -36,7 +36,7 @@ function SidebarNavContent({
   scrollRegionName?: "sidebar" | "mobile-sidebar";
 }) {
   const { user, can } = useAuth();
-  const { range, siteId } = useGlobalFilters();
+  const { range, siteId, managedDeviceId } = useGlobalFilters();
   const queryClient = useQueryClient();
   const activeItemRef = useRef<HTMLAnchorElement | null>(null);
   const [tooltip, setTooltip] = useState<FloatingTooltip | null>(null);
@@ -49,40 +49,41 @@ function SidebarNavContent({
   }, [activeItem?.id, collapsed]);
 
   const prefetchRoute = (to: string) => {
+    if (!managedDeviceId) return;
     const histRange = range === "live" ? "1h" : range;
     if (to === "/") {
       void queryClient.prefetchQuery({
-        queryKey: ["overview", range, siteId],
+        queryKey: ["overview", managedDeviceId, range, siteId],
         queryFn: () => apiClient.getOverview(range, siteId),
       });
     } else if (to === "/overview/top-usage") {
       void queryClient.prefetchQuery({
-        queryKey: ["overview-top-usage", "24h", "", "", "total", "", "", "", siteId, user.role],
+        queryKey: ["overview-top-usage", managedDeviceId, "24h", "", "", "total", "", "", "", siteId, user.role],
         queryFn: () => apiClient.getOverviewTopUsage({ range: "24h", metric: "total", siteId, limit: 10 }),
       });
     } else if (to === "/inventory/devices") {
       void queryClient.prefetchQuery({
-        queryKey: ["inventory-devices", siteId],
+        queryKey: ["inventory-devices", managedDeviceId, siteId],
         queryFn: () => apiClient.getInventoryDevices({ site: siteId }),
       });
     } else if (to === "/network/clients") {
       void queryClient.prefetchQuery({
-        queryKey: ["clients", siteId],
+        queryKey: ["clients", managedDeviceId, siteId],
         queryFn: () => apiClient.getClients(siteId),
       });
     } else if (to === "/traffic") {
       void queryClient.prefetchQuery({
-        queryKey: ["traffic-overview", histRange, siteId],
+        queryKey: ["traffic-overview", managedDeviceId, histRange, siteId],
         queryFn: () => apiClient.getTrafficOverview(histRange, siteId),
       });
     } else if (to === "/traffic/applications") {
       void queryClient.prefetchQuery({
-        queryKey: ["traffic-applications", histRange, siteId, ""],
+        queryKey: ["traffic-applications", managedDeviceId, histRange, siteId, ""],
         queryFn: () => apiClient.getApplicationTraffic(histRange, siteId, ""),
       });
     } else if (to === "/diagnostics") {
       void queryClient.prefetchQuery({
-        queryKey: ["diagnostics-validation", siteId],
+        queryKey: ["diagnostics-validation", managedDeviceId, siteId],
         queryFn: () => apiClient.getValidation(siteId),
       });
     }

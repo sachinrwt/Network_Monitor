@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { DualMetricChart } from "@/components/charts/DualMetricChart";
 import { MetricCard } from "@/components/charts/MetricCard";
@@ -19,13 +19,18 @@ import type { HistoryRange } from "@/types/network";
 const RANGES: HistoryRange[] = ["15m", "1h", "6h", "24h", "7d", "30d"];
 
 export function DeviceHistoryPage() {
-  const { siteId, useUtc, darkMode } = useGlobalFilters();
+  const { siteId, useUtc, darkMode, managedDeviceId } = useGlobalFilters();
   const [range, setRange] = useState<HistoryRange>("1h");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
 
+  useEffect(() => {
+    setSelectedDeviceId("");
+  }, [managedDeviceId]);
+
   const historyQuery = useQuery({
-    queryKey: ["device-history", range, siteId, selectedDeviceId],
+    queryKey: ["device-history", managedDeviceId, range, siteId, selectedDeviceId],
     queryFn: () => apiClient.getDeviceHistory(range, siteId, selectedDeviceId || undefined),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 
@@ -33,10 +38,10 @@ export function DeviceHistoryPage() {
     selectedDeviceId || historyQuery.data?.data.devices[0]?.id || "";
 
   const statusQuery = useQuery({
-    queryKey: ["device-status-history", range, siteId, activeDeviceId],
+    queryKey: ["device-status-history", managedDeviceId, range, siteId, activeDeviceId],
     queryFn: () =>
       apiClient.getDeviceStatusHistory(range, siteId, activeDeviceId || undefined),
-    enabled: Boolean(activeDeviceId),
+    enabled: Boolean(managedDeviceId) && Boolean(activeDeviceId),
     refetchInterval: 30_000,
   });
 

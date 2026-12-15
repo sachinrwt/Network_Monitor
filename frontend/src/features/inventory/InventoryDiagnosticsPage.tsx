@@ -15,20 +15,21 @@ import { formatTimestamp } from "@/lib/formatters";
 import { DIAGNOSTICS_SECTION_TABS } from "@/lib/navigation";
 
 export function InventoryDiagnosticsPage() {
-  const { useUtc } = useGlobalFilters();
+  const { useUtc, managedDeviceId } = useGlobalFilters();
   const [probing, setProbing] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
   const diagQuery = useQuery({
-    queryKey: ["inventory-diagnostics"],
+    queryKey: ["inventory-diagnostics", managedDeviceId],
     queryFn: () => apiClient.getInventoryDiagnostics(),
+    enabled: Boolean(managedDeviceId),
     refetchInterval: 30_000,
   });
 
   const capQuery = useQuery({
-    queryKey: ["inventory-capabilities"],
+    queryKey: ["inventory-capabilities", managedDeviceId],
     queryFn: () => apiClient.probeInventoryCapabilities(),
-    enabled: true,
+    enabled: Boolean(managedDeviceId),
   });
 
   const handleProbe = async () => {

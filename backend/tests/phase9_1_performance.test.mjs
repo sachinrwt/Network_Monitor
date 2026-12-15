@@ -134,8 +134,9 @@ test("Server HTTP handler serves ETag/304, Server-Timing, collector snapshots wi
   });
 
   const { server, baseUrl } = await startTestServer(handler);
+  const authHeaders = { "X-User-Role": "administrator" };
   try {
-    const r1 = await fetch(`${baseUrl}/api/v1/overview?range=1h&site_id=default`);
+    const r1 = await fetch(`${baseUrl}/api/v1/overview?range=1h&site_id=default`, { headers: authHeaders });
     assert.equal(r1.status, 200);
     const serverTiming = r1.headers.get("server-timing") || "";
     assert.match(serverTiming, /db;dur=/);
@@ -149,14 +150,14 @@ test("Server HTTP handler serves ETag/304, Server-Timing, collector snapshots wi
 
     // Conditional request matches ETag -> 304 Not Modified
     const r2 = await fetch(`${baseUrl}/api/v1/overview?range=1h&site_id=default`, {
-      headers: { "If-None-Match": etag },
+      headers: { ...authHeaders, "If-None-Match": etag },
     });
     assert.equal(r2.status, 304);
     assert.equal((await r2.text()).length, 0);
     assert.equal(liveCalls, 0);
 
     // Diagnostics performance endpoint reflects recorded route timings & SQLite PRAGMA
-    const perfRes = await fetch(`${baseUrl}/api/v1/diagnostics/performance`);
+    const perfRes = await fetch(`${baseUrl}/api/v1/diagnostics/performance`, { headers: authHeaders });
     assert.equal(perfRes.status, 200);
     const perfJson = await perfRes.json();
     assert.ok(perfJson.data.routes.some((r) => r.route === "GET /api/v1/overview"));
