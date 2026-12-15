@@ -53,17 +53,52 @@ Built-in zero-dependency `.pcap` / `.pcapng` frame decoder with optional bounded
 
 ---
 
-## Key Features (Phases 1–11)
+## Key Features (Phases 1–14)
 
 | Area | Highlights & Implemented Capabilities |
 |---|---|
 | **Dual UniFi Collection & Validation** | Official Integration API (`X-API-Key`) + mutex-guarded local session auth (`TOKEN` + `X-CSRF-Token`) with paginated reconciliation (`api_total_count` vs normalized counts), duplicate ID detection, stale heartbeat tracking, and `Diagnostics` validation endpoints. |
-| **90-Day Historical Time-Series** | Automated scheduled collectors (`15s` WAN throughput, `30s` device CPU/memory & client snapshots, `60s` traffic flows & syslog, `300s` full device/VLAN inventory) backed by idempotent SQLite migrations (`001`–`009`) and automatic `traffic_flow_rollups_hourly` / `client_traffic_hourly` aggregation. |
+| **Multi-Device Controller Management** | Manage multiple UDM / UniFi controllers from **Administration → Device Management** (`/admin/devices`) and switch active scope globally from the Top Bar (`controller_id` partitioning across migrations `001`–`010`, AES-256-GCM encrypted secrets, SSRF host protection, per-controller collector isolation). |
+| **Public Wall Display (`/display`)** | Standalone unauthenticated TV/wallboard dashboard with **Application Ranking** & **User Ranking (Download vs Upload)**, local brand/hospital/device icons, optional full hostname + IP sub-headings, and configurable **Ayushman ↔ Gen-Reg** AP slideshow. |
+| **90-Day Historical Time-Series** | Automated scheduled collectors (`15s` WAN throughput, `30s` device CPU/memory & client snapshots, `60s` traffic flows & syslog, `300s` full device/VLAN inventory) backed by idempotent SQLite migrations (`001`–`010`) and automatic `traffic_flow_rollups_hourly` / `client_traffic_hourly` aggregation. |
 | **Top Applications & Top Users** | Duration-attributed `/api/v1/overview/top-usage` analytics with `"Other"` buckets, cross-filtering by application or client, CSV exports, and role-enforced user attribution (`Investigator` / `Administrator`). |
 | **Websites & Unknown Traffic Analysis** | Evidence precedence hierarchy (`HTTP_HOST_OBSERVED > TLS_SNI_OBSERVED > FLOW_CONFIRMED > DNS_OBSERVED > IP_ONLY`), time-bounded DHCP `client_ip_history` matching, modular local DNS resolver ingestor (`adguard`, `pihole`, `generic`), PCAP DNS Answer IP/TTL parsing, immutable `rule_audit_log` triggers, and interactive drill-downs (`/investigation/websites`, `/investigation/websites/:domain`, `/clients/:clientId/websites`). |
 | **Network Inventory & Client Workflows** | Device inventory with default **Clients** view + **Ports** tab, searchable **Clients** table linking hostnames directly to per-client bandwidth & website history, VLAN/subnet mapping, and protocol/service port rollups. |
 | **Security Posture, Reports & RBAC** | Firewall policy visibility (`/security/firewall`), DNS/TLS metadata view (`/investigation/dns-tls`), CSV Operational Reports in decimal `MB`, and granular RBAC separating `Viewer`, `Network Operator`, `Investigator`, `Security Analyst`, `Administrator`, and `Auditor`. |
 | **Performance & Independent Scroll UI** | Fixed `100dvh` app shell with independent sidebar/content scrolling, lazy route code-splitting (`React.lazy`), response LRU cache with single-flight coalescing, ETag/304 & gzip support, and `/diagnostics/performance`. |
+
+---
+
+## Public Wall Display Feature (`/display`)
+
+The **Public Wall Display** (`/display`) provides a zero-login, read-only operational monitor built for clinic lobbies, NOC TVs, and unattended wallboards. It runs outside the authenticated application shell (no sidebar, Top Bar, admin routes, or `/api/v1/*` requests) and omits time-series charts so the screen stays readable at a glance.
+
+### Visual & Operational Highlights
+- **Full-Height No-Scroll Rankings:** Side-by-side **Application Ranking** and **User Ranking — Download vs Upload** panels expand cleanly to show all 10 ranked entries without inner panel scrollbars, displaying complete unwrapped names (`break-words whitespace-normal` + hover tooltips) and paired `MB` / `GB` units (`1 MB = 1,000,000 bytes`).
+- **Local Brand, Hospital & Device Icons:**
+  - Application rows render bundled local SVG brand/protocol marks (`YouTube`, `Google`, `Microsoft 365`, `WhatsApp`, `Zoom`, `TLS`, `QUIC`, `SMB`, `SSH`, etc.) and the bundled local hospital logo (`frontend/src/assets/eyesmart-emr.png`) for **EyeSmart EMR** (`sceh.eyesmartemr.in`), with zero external CDN requests.
+  - User rows render server-classified device icons (`desktop`, `laptop`, `smartphone`, `tablet`, `smart_tv`, `printer`, `server`, `network_device`, `unknown`) without exposing OS banners, MAC addresses, or vendor strings.
+- **Automatic Access Point Slideshow (`Ayushman ↔ Gen-Reg`):**
+  - Automatically rotates between dynamic **Ayushman** and **Gen-Reg** Access Points on a configurable interval (`30s` default, `15s`–`300s` presets) with a prominent **Current Access Point** badge and summary card, slide progress indicator, and non-overlapping React Query caching.
+  - Includes read-only controls (`Previous`, `Pause`/`Resume`, `Next`, `Auto: On/Off`, interval selector) persisted in `localStorage`, degrades gracefully if an AP goes offline, and hides interactive controls automatically in `?kiosk=1` mode.
+- **Privacy, Attribution & Fail-Closed Security:**
+  - **Disabled by default (`DISPLAY_ENABLED=false` → `404`)** and restricted strictly to `PUBLIC_ROUTE_ALLOWLIST` (`/display`, `/api/public/display/config`, `/api/public/display/access-points`, `/api/public/display/summary`), while all `/api/v1/*` routes fail closed with `401`.
+  - Configurable user visibility via `DISPLAY_USER_LABEL_MODE` (`masked` e.g. `ayu••••top`, daily-stable `alias` e.g. `Device 07`, or `hostname` for full LAN hostnames), optional IP sub-headings (`DISPLAY_SHOW_USER_IPS=true|false`), or complete user-panel hiding (`DISPLAY_SHOW_USERS=false`).
+  - Optional source IP/CIDR restriction (`DISPLAY_ALLOWED_NETWORKS`), optional `?key=` shared secret (`DISPLAY_ACCESS_TOKEN`), rate limiting (`60 req/min/IP`), `15s` single-flight `ResponseCache`, dark-mode burn-in pixel shift, Screen Wake Lock, and daily `03:00` soft reload for 24/7 TV stability.
+
+### `/display` URL Parameters
+
+| Parameter | Description | Default |
+|---|---|---|
+| `?device=<id>` | Managed controller ID (must be in `DISPLAY_ALLOWED_DEVICE_IDS`) | `DISPLAY_DEFAULT_DEVICE_ID` |
+| `?ap=<apId>` | Pins view to one Access Point (`?ap=all` pins All Access Points; overrides slideshow) | Auto-slideshow / All APs |
+| `?slideshow=1\|0` | Explicitly enables or disables `Ayushman ↔ Gen-Reg` rotation | `1` (when both exist) |
+| `?slideInterval=15..300` | Seconds per AP slide during slideshow rotation | `30` |
+| `?range=1h\|6h\|24h\|7d` | Aggregation window | `24h` |
+| `?refresh=15..300` | Background polling cadence in seconds | `30` |
+| `?theme=dark\|light` | Wallboard color scheme | `dark` |
+| `?kiosk=1` | Hides controls and auto-hides idle cursor for unattended TVs | Off |
+| `?key=<token>` | Shared access secret (required only if `DISPLAY_ACCESS_TOKEN` is set) | Unset |
 
 ---
 
@@ -82,11 +117,13 @@ flowchart LR
     COL["Scheduled Collectors<br/>(wan, metrics, inventory, flowSync)"]
     VIS["Attribution & Analysis<br/>(domain_visibility, top_usage, pcap_parser)"]
     CACHE["LRU Response Cache +<br/>Server-Timing + RBAC"]
-    SQLITE[("SQLite WAL<br/>data/unifi_history.db<br/>(Migrations 001-009)")]
+    SQLITE[("SQLite WAL<br/>data/unifi_history.db<br/>(Migrations 001-010)")]
+    PUB["Public Display API<br/>(/api/public/display/*)"]
   end
 
   subgraph Frontend["React 18 + TypeScript Console (:5175)"]
     UI["Overview, Top Usage, Network,<br/>Traffic, Websites & Domains,<br/>Packet Analyzer, Diagnostics"]
+    DISP["Standalone Wall Display<br/>(/display + AP Slideshow)"]
   end
 
   U1 --> COL
@@ -98,6 +135,9 @@ flowchart LR
   VIS --> SQLITE
   SQLITE --> CACHE
   CACHE --> UI
+  SQLITE --> PUB
+  CACHE --> PUB
+  PUB --> DISP
 ```
 
 ---
@@ -153,6 +193,16 @@ CLIENT_IP_HISTORY_RETENTION_DAYS=90
 # DNS_RESOLVER_URL=http://127.0.0.1:3000/control/querylog
 # DNS_RESOLVER_TOKEN=<optional-token>
 # DNS_POLL_INTERVAL_SEC=60
+
+# Optional Phases 13-14 Public Wall Display (/display)
+# DISPLAY_ENABLED=true
+# DISPLAY_DEFAULT_DEVICE_ID=ctrl-primary
+# DISPLAY_ALLOWED_DEVICE_IDS=ctrl-primary
+# DISPLAY_USER_LABEL_MODE=hostname
+# DISPLAY_SHOW_USER_IPS=true
+# DISPLAY_SHOW_USERS=true
+# DISPLAY_ALLOWED_NETWORKS=172.17.0.0/16,127.0.0.1/32
+# DISPLAY_ACCESS_TOKEN=<optional-shared-secret>
 ```
 
 ### 2. Start the Backend Server & Collectors
@@ -161,7 +211,7 @@ CLIENT_IP_HISTORY_RETENTION_DAYS=90
 node backend/server.mjs
 ```
 
-The API listens on `http://127.0.0.1:8000` and automatically applies SQLite migrations (`backend/db/migrations/001_*.sql` through `009_*.sql`). Production PostgreSQL + TimescaleDB reference DDL files are also maintained alongside each migration.
+The API listens on `http://127.0.0.1:8000` and automatically applies SQLite migrations (`backend/db/migrations/001_*.sql` through `010_*.sql`). Production PostgreSQL + TimescaleDB reference DDL files are also maintained alongside each migration.
 
 ### 3. Start the Frontend Console
 
@@ -181,18 +231,18 @@ Open **`http://127.0.0.1:5175/`** in your browser.
 ## Verification & Test Suites
 
 ```powershell
-# Run all 10 backend test suites (33 tests)
-Get-ChildItem -Name backend/tests/*.test.mjs | Sort-Object | ForEach-Object { node --test "backend/tests/$_" }
+# Run all 12 backend test suites (42 tests)
+node --test backend/tests/*.test.mjs
 
-# Run TypeScript check, production Vite build, and all 6 frontend test files (51 tests)
+# Run TypeScript check, production Vite build, and all 9 frontend test files (62 tests)
 cd frontend
 npm run build
 npm test
 ```
 
 Latest verified test coverage:
-- **Backend (`node:test`):** `33/33` passing across `10` suites (API integration, SQLite persistence, counter resets, local inventory/topology, flow dedup, PCAP/PCAPNG parsing, firewall & CSV formula sanitization, cache/Server-Timing, Top Usage rollups, and Phase 11 domain visibility + populated DB migration).
-- **Frontend (`Vitest` + `tsc -b`):** `51/51` passing across `6` test suites with clean `vite build`.
+- **Backend (`node:test`):** `42/42` passing across `12` suites (API integration, SQLite persistence, counter resets, local inventory/topology, flow dedup, PCAP/PCAPNG parsing, firewall & CSV formula sanitization, cache/Server-Timing, Top Usage rollups, Phase 11 domain visibility + populated DB migration, Phase 12 multi-device isolation/encryption/SSRF, and Phase 13–14 public display route isolation & device classification).
+- **Frontend (`Vitest` + `tsc -b`):** `62/62` passing across `9` test suites with clean `vite build`.
 
 ---
 
@@ -200,11 +250,11 @@ Latest verified test coverage:
 
 ```text
 backend/                 Zero-dependency Node.js ESM HTTP API, collectors, SQLite WAL & attribution engine
-  db/migrations/         Incremental SQLite (001-009) & TimescaleDB reference DDL files
-  tests/                 10 backend unit, integration & live-migration test suites
+  db/migrations/         Incremental SQLite (001-010) & TimescaleDB reference DDL files
+  tests/                 12 backend unit, integration & live-migration test suites
 frontend/                React 18, TypeScript, Vite, Tailwind CSS, TanStack Query/Table & ECharts 5 UI
-  src/features/          Overview, Network, Traffic, Investigation (Websites/Packets), Security & Diagnostics
-  src/tests/             6 Vitest UI, navigation, RBAC & workflow regression suites
+  src/features/          Overview, Network, Traffic, Investigation (Websites/Packets), Display, Security & Diagnostics
+  src/tests/             9 Vitest UI, navigation, RBAC, display & workflow regression suites
 docs/                    Phase specs, retention policies, performance baseline & architecture docs
 collector/ & grafana/    Optional Python InfluxDB collector & Grafana provisioning templates
 ```
@@ -213,6 +263,7 @@ collector/ & grafana/    Optional Python InfluxDB collector & Grafana provisioni
 
 - [Platform Overview & Complete API Reference](docs/project-overview.md)
 - [Phase 11 Specification — Unknown Application & Website Visibility](docs/phase11-specification.md)
+- [Phase 12 Specification — Multi-Device Management & Global Device Selector](docs/phase12-specification.md)
 - [Unknown Traffic Baseline Audit](docs/unknown-traffic-baseline.md)
 - [Data Retention Policy](docs/retention.md)
 - [Performance Baseline & Server-Timing Guide](docs/performance-baseline.md)
