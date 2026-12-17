@@ -124,6 +124,7 @@ test("Phase 4 HTTP endpoints report unavailable API metrics honestly and return 
   const handler = createRequestHandler({
     store,
     collector,
+    allowLegacyHeaderAuthForTests: true,
     getClient: () => {
       throw new Error("Offline");
     },

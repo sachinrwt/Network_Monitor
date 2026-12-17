@@ -16,7 +16,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{loc.pathname + loc.search}</div>;
 }
 
-function renderWithRouter(initialEntries: string[], role: Role = "network_operator") {
+function renderWithRouter(initialEntries: string[], role: Role = "network_engineer") {
   const queryClient = createQueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
@@ -70,7 +70,7 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
   });
 
   it("highlights Clients under Network (not Traffic) on parameterized client detail routes without highlighting parent", async () => {
-    renderWithRouter(["/traffic/clients/first"], "network_operator");
+    renderWithRouter(["/traffic/clients/first"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Client Traffic Details" })).toBeInTheDocument();
@@ -100,7 +100,7 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
   });
 
   it("keeps unknown routes unselected with zero active sidebar links and renders NotFoundPage", async () => {
-    renderWithRouter(["/non-existent-route"], "network_operator");
+    renderWithRouter(["/non-existent-route"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Page not found" })).toBeInTheDocument();
@@ -111,7 +111,7 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
   });
 
   it("preserves all permitted destinations and tooltips when sidebar is collapsed", async () => {
-    renderWithRouter(["/network/protocols"], "administrator");
+    renderWithRouter(["/network/protocols"], "admin");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Network Protocols & Service Ports" })).toBeInTheDocument();
@@ -132,7 +132,7 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
   });
 
   it("opens and closes mobile drawer and shows contextual tabs across consolidated pages", async () => {
-    renderWithRouter(["/inventory/devices"], "network_operator");
+    renderWithRouter(["/inventory/devices"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /Device Inventory/i })).toBeInTheDocument();
@@ -160,13 +160,14 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
       expect(screen.getByRole("heading", { name: "Network Overview" })).toBeInTheDocument();
     });
     const viewerNav = screen.getByRole("navigation", { name: "Primary navigation" });
-    expect(within(viewerNav).queryByText("Devices")).not.toBeInTheDocument();
+    expect(within(viewerNav).getByText("Devices")).toBeInTheDocument();
+    expect(within(viewerNav).queryByText("Clients")).not.toBeInTheDocument();
     expect(within(viewerNav).queryByText("Packet Analyzer")).not.toBeInTheDocument();
     expect(within(viewerNav).queryByText("Administration & Governance")).not.toBeInTheDocument();
     expect(within(viewerNav).getByText("Diagnostics")).toBeInTheDocument();
     unmount();
 
-    const inv = renderWithRouter(["/admin"], "investigator");
+    const inv = renderWithRouter(["/admin"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByText("Permission denied")).toBeInTheDocument();
     });
@@ -175,7 +176,7 @@ describe("Phase 9 Navigation Architecture & Active State", () => {
     expect(within(invNav).queryByText("Administration & Governance")).not.toBeInTheDocument();
     inv.unmount();
 
-    renderWithRouter(["/admin"], "administrator");
+    renderWithRouter(["/admin"], "admin");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Administration & Governance" })).toBeInTheDocument();
     });

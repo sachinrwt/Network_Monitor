@@ -10,7 +10,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{loc.pathname + loc.search}</div>;
 }
 
-function renderPhase11(initialEntries: string[], role: Role = "investigator") {
+function renderPhase11(initialEntries: string[], role: Role = "network_engineer") {
   const queryClient = createQueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
@@ -24,7 +24,7 @@ function renderPhase11(initialEntries: string[], role: Role = "investigator") {
 
 describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
   it("renders Websites & Domains overview, distinguishes DNS Lookup Only from Flow Confirmed, and drills into Unknown Reasons", async () => {
-    const { container } = renderPhase11(["/investigation/websites"], "investigator");
+    const { container } = renderPhase11(["/investigation/websites"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Websites & Domains" })).toBeInTheDocument();
@@ -59,7 +59,7 @@ describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
   });
 
   it("shows explicit empty state when switching to a site with no domain evidence", async () => {
-    renderPhase11(["/investigation/websites"], "investigator");
+    renderPhase11(["/investigation/websites"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByText("pacs.clinic.org")).toBeInTheDocument();
@@ -74,7 +74,7 @@ describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
   });
 
   it("loads DomainDetailPage and blocks manual promotion for ambiguous matches", async () => {
-    const view1 = renderPhase11(["/investigation/websites/pacs.clinic.org"], "investigator");
+    const view1 = renderPhase11(["/investigation/websites/pacs.clinic.org"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "pacs.clinic.org" })).toBeInTheDocument();
@@ -88,7 +88,7 @@ describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
     view1.unmount();
 
     // Ambiguous domain disables promotion cleanly
-    renderPhase11(["/investigation/websites/cdn-shared.example.net"], "investigator");
+    renderPhase11(["/investigation/websites/cdn-shared.example.net"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "cdn-shared.example.net" })).toBeInTheDocument();
       expect(screen.getByText(/Shared IP ambiguity detected/i)).toBeInTheDocument();
@@ -103,7 +103,7 @@ describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
     });
     viewerView.unmount();
 
-    const invView = renderPhase11(["/clients/00:1b:21:aa:44:10/websites"], "investigator");
+    const invView = renderPhase11(["/clients/00:1b:21:aa:44:10/websites"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: /Client Website History/i })).toBeInTheDocument();
       expect(screen.getByText("pacs.clinic.org")).toBeInTheDocument();
@@ -112,7 +112,7 @@ describe("Phase 11 Unknown Application Analysis & Website Visibility", () => {
     invView.unmount();
 
     // Client Traffic Details exposes Website History link for investigator
-    renderPhase11(["/traffic/clients/first"], "investigator");
+    renderPhase11(["/traffic/clients/first"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Client Traffic Details" })).toBeInTheDocument();
       const link = screen.getByRole("link", { name: "Website History" });

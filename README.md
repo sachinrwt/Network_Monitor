@@ -51,9 +51,14 @@ Built-in zero-dependency `.pcap` / `.pcapng` frame decoder with optional bounded
 
 ![Packet Analyzer](docs/images/packet-analyzer.png)
 
+### 5. Public Wall Display (`/display`)
+Zero-login read-only wallboard featuring **Ayushman ↔ Gen-Reg** Access Point slideshow rotation, **Application Ranking** with local brand/hospital logos (including EyeSmart EMR), and **User Ranking — Download vs Upload** with device icons and configurable privacy modes.
+
+![Public Wall Display](docs/images/public-display.png)
+
 ---
 
-## Key Features (Phases 1–14)
+## Key Features (Phases 1–15)
 
 | Area | Highlights & Implemented Capabilities |
 |---|---|
@@ -64,8 +69,22 @@ Built-in zero-dependency `.pcap` / `.pcapng` frame decoder with optional bounded
 | **Top Applications & Top Users** | Duration-attributed `/api/v1/overview/top-usage` analytics with `"Other"` buckets, cross-filtering by application or client, CSV exports, and role-enforced user attribution (`Investigator` / `Administrator`). |
 | **Websites & Unknown Traffic Analysis** | Evidence precedence hierarchy (`HTTP_HOST_OBSERVED > TLS_SNI_OBSERVED > FLOW_CONFIRMED > DNS_OBSERVED > IP_ONLY`), time-bounded DHCP `client_ip_history` matching, modular local DNS resolver ingestor (`adguard`, `pihole`, `generic`), PCAP DNS Answer IP/TTL parsing, immutable `rule_audit_log` triggers, and interactive drill-downs (`/investigation/websites`, `/investigation/websites/:domain`, `/clients/:clientId/websites`). |
 | **Network Inventory & Client Workflows** | Device inventory with default **Clients** view + **Ports** tab, searchable **Clients** table linking hostnames directly to per-client bandwidth & website history, VLAN/subnet mapping, and protocol/service port rollups. |
-| **Security Posture, Reports & RBAC** | Firewall policy visibility (`/security/firewall`), DNS/TLS metadata view (`/investigation/dns-tls`), CSV Operational Reports in decimal `MB`, and granular RBAC separating `Viewer`, `Network Operator`, `Investigator`, `Security Analyst`, `Administrator`, and `Auditor`. |
+| **Security Posture, Reports & RBAC** | Firewall policy visibility (`/security/firewall`), DNS/TLS metadata view (`/investigation/dns-tls`), CSV Operational Reports in decimal `MB`, and backend-enforced three-role RBAC (`Admin`, `Network Engineer`, `Viewer`) with per-controller `View` / `Manage` assignments. |
+| **Multi-User Auth, Controlled Changes & Audit** | Real cookie-session authentication (`node:crypto` `scrypt`, CSRF, brute-force lockout, RFC 6238 TOTP 2FA + recovery codes, first-run Admin setup), two-step server-verified change confirmations (`/network/changes`), optional guarded controller writes, 9-step TLS-pinned controller onboarding (`/admin/devices/new`), shared backend/frontend validation (`shared/validation.mjs`), and append-only SHA-256 hash-chained `audit_log` (`/admin/audit`). |
 | **Performance & Independent Scroll UI** | Fixed `100dvh` app shell with independent sidebar/content scrolling, lazy route code-splitting (`React.lazy`), response LRU cache with single-flight coalescing, ETag/304 & gzip support, and `/diagnostics/performance`. |
+
+---
+
+## Multi-User Access Control, Controlled Changes & Audit
+
+- **Three Backend-Authoritative Roles:**
+  - **Admin (`admin`):** Manages users, role/device assignments, controller onboarding, system settings, and full audit log verification/export.
+  - **Network Engineer (`network_engineer`):** Investigates traffic, websites, packet captures, and alerts on assigned devices; applies controlled changes on devices with `Manage` access; views own activity (`My activity`).
+  - **Viewer (`viewer`):** Read-only aggregate dashboards and aggregate reports on assigned devices (per-client details hidden by default unless `VIEWER_SEES_CLIENT_NAMES=true`).
+- **Device Assignment Isolation:** Non-Admin users only see and query controllers explicitly assigned to them (`View` or `Manage`). Authorization runs on the backend before cache lookups, returning `404` for unassigned devices identically to non-existent ones.
+- **Authentication & Session Security:** Per-user `scrypt` password hashing (min 12 chars + common-password check), `HttpOnly` / `SameSite=Lax` cookies, `30m` idle and `12h` absolute timeouts, `X-CSRF-Token` validation on non-GET requests, rate-limited login lockout, mandatory TOTP 2FA for Admins by default, and self-service session revocation (`/account`).
+- **Two-Step Controlled Changes & Lockout Protection:** Controller write actions are off by default (`CONTROLLER_WRITES_ENABLED=false` globally and `writes_enabled=false` per device). Every change requires `POST /api/v1/changes/preview` followed by `POST /api/v1/changes/:id/confirm` with plan-hash verification, state-drift checks, and typed confirmation + password re-auth for high-risk actions, while blocking uplink/trunk/gateway lockouts.
+- **Tamper-Evident Audit Log & Onboarding Wizard:** SQLite triggers prevent `UPDATE`/`DELETE` on `audit_log`, each row chains SHA-256 `prev_hash` → `row_hash`, secrets are redacted via `scrubAuditDetail`, and Admins can onboard controllers with SHA-256 TLS fingerprint pinning via `/admin/devices/new`.
 
 ---
 
@@ -231,18 +250,18 @@ Open **`http://127.0.0.1:5175/`** in your browser.
 ## Verification & Test Suites
 
 ```powershell
-# Run all 12 backend test suites (42 tests)
+# Run all 13 backend test suites (45 tests)
 node --test backend/tests/*.test.mjs
 
-# Run TypeScript check, production Vite build, and all 9 frontend test files (62 tests)
+# Run TypeScript check, production Vite build, and all 10 frontend test files (65 tests)
 cd frontend
 npm run build
 npm test
 ```
 
 Latest verified test coverage:
-- **Backend (`node:test`):** `42/42` passing across `12` suites (API integration, SQLite persistence, counter resets, local inventory/topology, flow dedup, PCAP/PCAPNG parsing, firewall & CSV formula sanitization, cache/Server-Timing, Top Usage rollups, Phase 11 domain visibility + populated DB migration, Phase 12 multi-device isolation/encryption/SSRF, and Phase 13–14 public display route isolation & device classification).
-- **Frontend (`Vitest` + `tsc -b`):** `62/62` passing across `9` test suites with clean `vite build`.
+- **Backend (`node:test`):** `45/45` passing across `13` suites (API integration, SQLite persistence, counter resets, local inventory/topology, flow dedup, PCAP/PCAPNG parsing, firewall & CSV formula sanitization, cache/Server-Timing, Top Usage rollups, Phase 11 domain visibility + populated DB migration, Phase 12 multi-device isolation/encryption/SSRF, Phase 13–14 public display route isolation & device classification, and Phase 15 auth/sessions/TOTP/RBAC/assignments/two-step changes/audit hash chain).
+- **Frontend (`Vitest` + `tsc -b`):** `65/65` passing across `10` test suites with clean `vite build`.
 
 ---
 
@@ -262,6 +281,10 @@ collector/ & grafana/    Optional Python InfluxDB collector & Grafana provisioni
 ### Reference Documentation
 
 - [Platform Overview & Complete API Reference](docs/project-overview.md)
+- [Access Control & Authentication Architecture](docs/access-control.md)
+- [Connecting and Configuring UniFi Devices](docs/connecting-unifi-devices.md)
+- [Tamper-Evident Audit Log](docs/audit-log.md)
+- [Shared Input Validation Rules](docs/validation-rules.md)
 - [Phase 11 Specification — Unknown Application & Website Visibility](docs/phase11-specification.md)
 - [Phase 12 Specification — Multi-Device Management & Global Device Selector](docs/phase12-specification.md)
 - [Unknown Traffic Baseline Audit](docs/unknown-traffic-baseline.md)

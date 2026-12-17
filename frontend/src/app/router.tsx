@@ -17,7 +17,14 @@ const AlertsPage = lazyNamed(() => import("@/features/alerts/AlertsPage"), "Aler
 const SecurityPosturePage = lazyNamed(() => import("@/features/alerts/SecurityPosturePage"), "SecurityPosturePage");
 const SystemLogPage = lazyNamed(() => import("@/features/alerts/SystemLogPage"), "SystemLogPage");
 const AdminPage = lazyNamed(() => import("@/features/admin/AdminPage"), "AdminPage");
+const AuditLogPage = lazyNamed(() => import("@/features/admin/AuditLogPage"), "AuditLogPage");
+const ControllerOnboardingWizardPage = lazyNamed(() => import("@/features/admin/ControllerOnboardingWizardPage"), "ControllerOnboardingWizardPage");
 const DeviceManagementPage = lazyNamed(() => import("@/features/admin/DeviceManagementPage"), "DeviceManagementPage");
+const UsersAccessPage = lazyNamed(() => import("@/features/admin/UsersAccessPage"), "UsersAccessPage");
+const AccountPage = lazyNamed(() => import("@/features/auth/AccountPage"), "AccountPage");
+const LoginPage = lazyNamed(() => import("@/features/auth/LoginPage"), "LoginPage");
+const ConnectUniFiGuidePage = lazyNamed(() => import("@/features/help/ConnectUniFiGuidePage"), "ConnectUniFiGuidePage");
+const ControlledChangesPage = lazyNamed(() => import("@/features/network/ControlledChangesPage"), "ControlledChangesPage");
 const PublicDisplayPage = lazyNamed(() => import("@/features/display/PublicDisplayPage"), "PublicDisplayPage");
 const SectionPlaceholderPage = lazyNamed(() => import("@/features/common/SectionPlaceholderPage"), "SectionPlaceholderPage");
 const ConversationsPage = lazyNamed(() => import("@/features/conversations/ConversationsPage"), "ConversationsPage");
@@ -138,7 +145,10 @@ function RouteGuard({
 
 export function AppRoutes() {
   const location = useLocation();
-  if (normalizePathname(location.pathname) === "/display") {
+  const { authenticated, loading } = useAuth();
+  const normalizedPath = normalizePathname(location.pathname);
+
+  if (normalizedPath === "/display") {
     return (
       <Suspense
         fallback={
@@ -149,6 +159,22 @@ export function AppRoutes() {
       >
         <PublicDisplayPage />
       </Suspense>
+    );
+  }
+
+  if (normalizedPath === "/login" || (!authenticated && !loading)) {
+    return (
+      <Suspense fallback={<RouteSkeleton />}>
+        <LoginPage />
+      </Suspense>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="p-8">
+        <RouteSkeleton />
+      </div>
     );
   }
 
@@ -460,6 +486,47 @@ export function AppRoutes() {
             </RouteGuard>
           }
         />
+        <Route
+          path="/admin/devices/new"
+          element={
+            <RouteGuard permission="manage_devices">
+              <ControllerOnboardingWizardPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="/admin/users"
+          element={
+            <RouteGuard permission="manage_users">
+              <UsersAccessPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="/admin/audit"
+          element={
+            <RouteGuard permission={["view_audit", "view_own_audit"]}>
+              <AuditLogPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="/network/changes"
+          element={
+            <RouteGuard permission="apply_changes">
+              <ControlledChangesPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="/help/connect-unifi"
+          element={
+            <RouteGuard permission="manage_devices">
+              <ConnectUniFiGuidePage />
+            </RouteGuard>
+          }
+        />
+        <Route path="/account" element={<AccountPage />} />
 
         <Route path="*" element={<NotFoundPage />} />
       </Routes>

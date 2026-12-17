@@ -285,7 +285,7 @@ test("FlowSyncManager deduplicates flows, enforces retention/maxRows cap, evalua
     assert.equal(r2.flowsInserted, 0);
 
     const collector = new ScheduledCollector({ getClient: () => { throw new Error("Unused"); }, store });
-    const handler = createRequestHandler({ store, collector, flowSync });
+    const handler = createRequestHandler({ store, collector, flowSync, allowLegacyHeaderAuthForTests: true });
     const srv = http.createServer(handler);
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${srv.address().port}`;

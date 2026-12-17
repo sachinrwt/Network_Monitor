@@ -9,6 +9,8 @@ import {
   FileSpreadsheet,
   Gauge,
   Globe,
+  HelpCircle,
+  KeyRound,
   Laptop,
   LayoutDashboard,
   LayoutGrid,
@@ -24,6 +26,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Stethoscope,
+  Users,
 } from "lucide-react";
 import type { Permission } from "@/lib/permissions";
 
@@ -115,7 +118,7 @@ export const NAV_GROUPS: NavGroup[] = [
         to: "/network/clients",
         groupId: "network",
         icon: Laptop,
-        permission: "view_network",
+        permission: "view_client_details",
         matchPatterns: [
           "/network/clients",
           "/inventory/clients",
@@ -140,6 +143,15 @@ export const NAV_GROUPS: NavGroup[] = [
         icon: Radio,
         permission: "view_network",
         matchPatterns: ["/network/protocols"],
+      },
+      {
+        id: "controlled-changes",
+        label: "Controlled Changes",
+        to: "/network/changes",
+        groupId: "network",
+        icon: SlidersHorizontal,
+        permission: "apply_changes",
+        matchPatterns: ["/network/changes"],
       },
     ],
   },
@@ -311,13 +323,49 @@ export const NAV_GROUPS: NavGroup[] = [
         matchPatterns: ["/admin"],
       },
       {
+        id: "users-access",
+        label: "Users & Access",
+        to: "/admin/users",
+        groupId: "administration",
+        icon: Users,
+        permission: "manage_users",
+        matchPatterns: ["/admin/users"],
+      },
+      {
         id: "managed-devices",
         label: "Device Management",
         to: "/admin/devices",
         groupId: "administration",
         icon: Server,
         permission: "manage_devices",
-        matchPatterns: ["/admin/devices"],
+        matchPatterns: ["/admin/devices", "/admin/devices/new"],
+      },
+      {
+        id: "tamper-audit-log",
+        label: "Audit Log",
+        to: "/admin/audit",
+        groupId: "administration",
+        icon: ScrollText,
+        permission: ["view_audit", "view_own_audit"],
+        matchPatterns: ["/admin/audit"],
+      },
+      {
+        id: "connect-unifi-guide",
+        label: "Connect UniFi Guide",
+        to: "/help/connect-unifi",
+        groupId: "administration",
+        icon: HelpCircle,
+        permission: "manage_devices",
+        matchPatterns: ["/help/connect-unifi"],
+      },
+      {
+        id: "account-security",
+        label: "Account & Security",
+        to: "/account",
+        groupId: "administration",
+        icon: KeyRound,
+        permission: "view_overview",
+        matchPatterns: ["/account"],
       },
       {
         id: "diagnostics",
@@ -345,8 +393,8 @@ export const DEVICE_SECTION_TABS: PageTabItem[] = [
 ];
 
 export const CLIENT_SECTION_TABS: PageTabItem[] = [
-  { label: "Connected Clients", to: "/network/clients", permission: "view_network" },
-  { label: "Port & AP Associations", to: "/inventory/clients", permission: "view_network" },
+  { label: "Connected Clients", to: "/network/clients", permission: "view_client_details" },
+  { label: "Port & AP Associations", to: "/inventory/clients", permission: "view_client_details" },
 ];
 
 export const VLAN_SECTION_TABS: PageTabItem[] = [
@@ -365,7 +413,10 @@ export const DIAGNOSTICS_SECTION_TABS: PageTabItem[] = [
 
 export const ADMIN_SECTION_TABS: PageTabItem[] = [
   { label: "Governance & Storage", to: "/admin", permission: "manage_users" },
+  { label: "Users & Access", to: "/admin/users", permission: "manage_users" },
   { label: "Device Management", to: "/admin/devices", permission: "manage_devices" },
+  { label: "Audit Log", to: "/admin/audit", permission: ["view_audit", "view_own_audit"] },
+  { label: "Connect UniFi Guide", to: "/help/connect-unifi", permission: "manage_devices" },
 ];
 
 export function normalizePathname(rawPath: string): string {

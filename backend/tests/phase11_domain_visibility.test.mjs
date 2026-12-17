@@ -366,7 +366,7 @@ test("Evidence precedence, DNS-to-flow correlation, shared-CDN ambiguity, unknow
     assert.equal(reasonSet.has(UNKNOWN_REASONS.INSUFFICIENT_CLIENT_ATTRIBUTION), true);
 
     // HTTP API & RBAC checks
-    const handler = createRequestHandler({ store, collector: null, dnsIngestor: ingestor });
+    const handler = createRequestHandler({ store, collector: null, dnsIngestor: ingestor, allowLegacyHeaderAuthForTests: true });
     const { server, baseUrl } = await startTestServer(handler);
     try {
       // Viewer blocked from per-client and promotion routes, and masked in unknown flows

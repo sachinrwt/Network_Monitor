@@ -165,6 +165,7 @@ export class HistoryStore {
       "008_phase10_1_rollups_and_indexes.sql",
       "009_phase11_domain_visibility.sql",
       "010_phase12_multi_device.sql",
+      "011_phase15_access_changes_audit.sql",
     ];
 
     const hasMigTable = this.db

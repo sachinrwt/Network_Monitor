@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import tls from "node:tls";
 import { sanitizeSecretString } from "./credentials.mjs";
 import { assertSafeControllerUrl, ConnectionTestRateLimiter } from "./ssrf_policy.mjs";
 import { UniFiIntegrationClient } from "./unifi_integration.mjs";
@@ -49,6 +50,11 @@ function sanitizeDeviceRow(row) {
     cert_fingerprint: row.cert_fingerprint ?? null,
     has_api_key: Boolean(row.api_key_secret_ref),
     has_local_credentials: Boolean(row.local_secret_ref),
+    has_change_credentials: Boolean(row.change_api_key_secret_ref || row.change_local_secret_ref),
+    credentials_updated_at: row.credentials_updated_at ?? row.updated_at ?? null,
+    writes_enabled: Boolean(row.writes_enabled),
+    display_enabled: Boolean(row.display_enabled),
+    disabled: Boolean(row.disabled),
     enabled: Boolean(row.enabled),
     is_default: Boolean(row.is_default),
     connection_status: row.connection_status || (row.enabled ? "unknown" : "disabled"),
@@ -504,6 +510,9 @@ export class DeviceRegistryService {
              cert_fingerprint = ?,
              enabled = ?,
              is_default = ?,
+             writes_enabled = ?,
+             display_enabled = ?,
+             disabled = ?,
              connection_status = ?,
              updated_at = ?
            WHERE id = ?`
@@ -520,6 +529,9 @@ export class DeviceRegistryService {
           patch?.cert_fingerprint !== undefined ? (patch.cert_fingerprint ? String(patch.cert_fingerprint).trim() : null) : existingRow.cert_fingerprint,
           nextEnabled,
           nextEnabled ? nextDefault : 0,
+          patch?.writes_enabled !== undefined ? (patch.writes_enabled ? 1 : 0) : Number(existingRow.writes_enabled || 0),
+          patch?.display_enabled !== undefined ? (patch.display_enabled ? 1 : 0) : Number(existingRow.display_enabled || 0),
+          patch?.disabled !== undefined ? (patch.disabled ? 1 : 0) : Number(existingRow.disabled || 0),
           nextStatus,
           nowIso,
           id
@@ -649,12 +661,30 @@ export class DeviceRegistryService {
           `UPDATE managed_devices SET
              enabled = 0,
              is_default = 0,
+             writes_enabled = 0,
+             display_enabled = 0,
+             disabled = 1,
+             api_key_secret_ref = NULL,
+             local_secret_ref = NULL,
+             change_api_key_secret_ref = NULL,
+             change_local_secret_ref = NULL,
              connection_status = 'disabled',
              deleted_at = ?,
              updated_at = ?
            WHERE id = ?`
         )
         .run(nowIso, nowIso, id);
+
+      for (const ref of [
+        existingRow.api_key_secret_ref,
+        existingRow.local_secret_ref,
+        existingRow.change_api_key_secret_ref,
+        existingRow.change_local_secret_ref,
+      ]) {
+        if (ref) {
+          this.db.prepare("DELETE FROM managed_device_secrets WHERE secret_ref = ?").run(ref);
+        }
+      }
 
       this._appendAudit({
         controllerId: id,
@@ -903,5 +933,89 @@ export class DeviceRegistryService {
       )
       .run(userId, target.id, nowIso);
     return { selected_controller_id: target.id, updated_at: nowIso };
+  }
+
+  async inspectTlsFingerprint(rawUrl, timeoutMs = 4000) {
+    const { parsed, resolvedIp } = await assertSafeControllerUrl(rawUrl, this.urlPolicyOpts);
+    const port = Number(parsed.port || 443);
+    return new Promise((resolve, reject) => {
+      const socket = tls.connect(
+        {
+          host: resolvedIp,
+          port,
+          servername: parsed.hostname,
+          rejectUnauthorized: false,
+          timeout: timeoutMs,
+        },
+        () => {
+          try {
+            const cert = socket.getPeerCertificate();
+            socket.end();
+            if (!cert || !cert.fingerprint256) {
+              reject(new Error("Controller presented no TLS certificate"));
+              return;
+            }
+            resolve({
+              host: parsed.hostname,
+              resolved_ip: resolvedIp,
+              port,
+              fingerprint_sha256: cert.fingerprint256,
+              subject: cert.subject?.CN || parsed.hostname,
+              issuer: cert.issuer?.CN || null,
+              valid_to: cert.valid_to || null,
+            });
+          } catch (err) {
+            socket.destroy();
+            reject(err);
+          }
+        }
+      );
+      socket.on("timeout", () => {
+        socket.destroy();
+        reject(new Error("TLS fingerprint inspection timed out"));
+      });
+      socket.on("error", (err) => {
+        reject(err);
+      });
+    });
+  }
+
+  async probeCapabilities(id) {
+    const dev = this.getDevice(id);
+    if (!dev) {
+      const err = new Error(`Managed device '${id}' not found`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const creds = this.getDecryptedCredentials(id);
+    const connTest = await this.testConnection({ deviceId: id, actor: "probe" });
+    const hasDevices =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM device_inventory WHERE controller_id = ?").get(id).cnt > 0;
+    const hasClients =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM clients WHERE controller_id = ?").get(id).cnt > 0;
+    const hasNetworks =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM network_inventory WHERE controller_id = ?").get(id).cnt > 0;
+    const hasFlows =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM traffic_flows WHERE controller_id = ?").get(id).cnt > 0;
+    const hasSyslog =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM system_log_events WHERE controller_id = ?").get(id).cnt > 0;
+    const hasPorts =
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM switch_port_state WHERE controller_id = ?").get(id).cnt > 0;
+
+    return {
+      device_id: id,
+      connection: connTest,
+      checks: [
+        { key: "connectivity", label: "Controller Reachability & Integration API", status: connTest.ok ? "pass" : "fail", detail: connTest.ok ? `${connTest.sites_detected} site(s)` : connTest.error_summary },
+        { key: "local_auth", label: "Local Controller Session Credentials", status: creds?.localUser && creds?.localPass ? "pass" : "warn", detail: creds?.localUser ? `Configured (${creds.localUser})` : "Not configured (Integration API only)" },
+        { key: "health", label: "Device & Gateway Health", status: hasDevices ? "pass" : "warn", detail: hasDevices ? "Device inventory synced" : "Awaiting first sync" },
+        { key: "clients", label: "Client Inventory & Associations", status: hasClients ? "pass" : "warn", detail: hasClients ? "Clients collected" : "Awaiting first sync" },
+        { key: "networks", label: "Networks & VLANs", status: hasNetworks ? "pass" : "warn", detail: hasNetworks ? "Networks collected" : "Awaiting first sync" },
+        { key: "dpi_flows", label: "Traffic Flows & DPI Visibility", status: hasFlows ? "pass" : "warn", detail: hasFlows ? "Flow telemetry active" : "No flows synced yet" },
+        { key: "system_log", label: "Security & System Log Events", status: hasSyslog ? "pass" : "warn", detail: hasSyslog ? "System log active" : "No syslog events synced yet" },
+        { key: "switch_ports", label: "Switch Port Inventory", status: hasPorts ? "pass" : "warn", detail: hasPorts ? "Switch ports available" : "No switches synced yet" },
+        { key: "writes", label: "Controlled Change Actions", status: dev.writes_enabled ? "pass" : "warn", detail: dev.writes_enabled ? "Enabled on device" : "Disabled (default safe)" },
+      ],
+    };
   }
 }

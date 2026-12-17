@@ -453,6 +453,7 @@ test("PacketCaptureManager manages lifecycle, RBAC, download lock, dashboard Top
       store,
       collector: { running: false, getHealth: () => ({}) },
       packetCapture: pcm,
+      allowLegacyHeaderAuthForTests: true,
     });
     const srv = http.createServer(handler);
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));

@@ -8,7 +8,7 @@ import { resetMockManagedDevices } from "@/lib/mock-data";
 import { resolveActiveNavItem } from "@/lib/navigation";
 import type { Role } from "@/lib/permissions";
 
-function renderApp(initialEntries: string[] = ["/"], role: Role = "administrator") {
+function renderApp(initialEntries: string[] = ["/"], role: Role = "admin") {
   const queryClient = createQueryClient();
   return {
     queryClient,
@@ -33,7 +33,7 @@ describe("Phase 12 — Multi-Device Management & Global Device Selector", () => 
   });
 
   it("renders Global Managed UniFi Controller selector in TopBar and scopes Overview metrics on switch", async () => {
-    renderApp(["/"], "network_operator");
+    renderApp(["/"], "network_engineer");
 
     const controllerSelect = await screen.findByLabelText("Managed UniFi Controller");
     expect(controllerSelect).toBeInTheDocument();
@@ -87,7 +87,7 @@ describe("Phase 12 — Multi-Device Management & Global Device Selector", () => 
   it("enforces admin-only RBAC on Device Management route & sidebar navigation", async () => {
     expect(resolveActiveNavItem("/admin/devices")?.id).toBe("managed-devices");
 
-    const { unmount } = renderApp(["/admin/devices"], "network_operator");
+    const { unmount } = renderApp(["/admin/devices"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByText("Permission denied")).toBeInTheDocument();
     });
@@ -95,7 +95,7 @@ describe("Phase 12 — Multi-Device Management & Global Device Selector", () => 
     expect(within(opNav).queryByText("Device Management")).not.toBeInTheDocument();
     unmount();
 
-    renderApp(["/admin/devices"], "administrator");
+    renderApp(["/admin/devices"], "admin");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Device Management" })).toBeInTheDocument();
     });
@@ -109,7 +109,7 @@ describe("Phase 12 — Multi-Device Management & Global Device Selector", () => 
   });
 
   it("supports dynamic Add (4+ devices), pre-save Test Connection, empty-input Key Rotation, Sync, Audit Log, and Soft Remove", async () => {
-    renderApp(["/admin/devices"], "administrator");
+    renderApp(["/admin/devices"], "admin");
 
     await waitFor(() => {
       expect(screen.getByText("Managed UniFi Controllers (3)")).toBeInTheDocument();

@@ -133,14 +133,20 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "/api/v1";
 const USE_MOCKS = (import.meta.env.VITE_USE_MOCKS ?? "true") !== "false";
 
 let currentAuthHeaders: { role: string; actor: string } = {
-  role: "investigator",
-  actor: "netops@hospital.local",
+  role: "network_engineer",
+  actor: "netops",
 };
+
+let currentCsrfToken: string | null = null;
 
 let currentManagedDeviceId: string | null = null;
 
 export function setClientAuthHeaders(role: string, actor: string) {
   currentAuthHeaders = { role, actor };
+}
+
+export function setClientCsrfToken(token: string | null) {
+  currentCsrfToken = token && token.trim() ? token.trim() : null;
 }
 
 export function setClientManagedDeviceId(id: string | null) {
@@ -173,12 +179,14 @@ async function fetchJson<T>(
   const targetPath =
     scope === "device" ? appendManagedDeviceQuery(path, effectiveDeviceId) : path;
 
+  const method = String(init?.method || "GET").toUpperCase();
   const res = await fetch(`${API_BASE}${targetPath}`, {
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
       "X-User-Role": currentAuthHeaders.role,
       "X-Actor-Name": currentAuthHeaders.actor,
+      ...(method !== "GET" && currentCsrfToken ? { "X-CSRF-Token": currentCsrfToken } : {}),
       ...(effectiveDeviceId ? { "X-Managed-Device-Id": effectiveDeviceId } : {}),
       ...(init?.headers ?? {}),
     },
@@ -1274,8 +1282,8 @@ export const apiClient = {
       const data = getMockOverviewTopUsage(params.siteId || "default", {
         ...params,
         includeUsers:
-          currentAuthHeaders.role === "investigator" ||
-          currentAuthHeaders.role === "administrator",
+          currentAuthHeaders.role === "network_engineer" ||
+          currentAuthHeaders.role === "admin",
       });
       return {
         data,
@@ -1314,8 +1322,8 @@ export const apiClient = {
   ): Promise<ApiResponse<OverviewTopUsageUserDetailResponse>> {
     if (USE_MOCKS) {
       if (
-        currentAuthHeaders.role !== "investigator" &&
-        currentAuthHeaders.role !== "administrator"
+        currentAuthHeaders.role !== "network_engineer" &&
+        currentAuthHeaders.role !== "admin"
       ) {
         throw new Error("API 403: Forbidden");
       }
@@ -1600,7 +1608,7 @@ export const apiClient = {
   async getWebsiteDetail(domain: string, params: { range?: string; siteId?: string } = {}): Promise<ApiResponse<WebsiteDetailResponse>> {
     if (USE_MOCKS) {
       const includeClients =
-        currentAuthHeaders.role === "investigator" || currentAuthHeaders.role === "administrator";
+        currentAuthHeaders.role === "network_engineer" || currentAuthHeaders.role === "admin";
       return {
         data: getMockWebsiteDetail(domain, includeClients),
         meta: buildMeta("domain_visibility", params.range || "24h"),
@@ -1637,8 +1645,8 @@ export const apiClient = {
   } = {}): Promise<ApiResponse<ClientWebsitesResponse>> {
     if (USE_MOCKS) {
       if (
-        currentAuthHeaders.role !== "investigator" &&
-        currentAuthHeaders.role !== "administrator"
+        currentAuthHeaders.role !== "network_engineer" &&
+        currentAuthHeaders.role !== "admin"
       ) {
         throw new Error("API 403: Forbidden");
       }
@@ -1657,7 +1665,7 @@ export const apiClient = {
   async getUnknownTrafficSummary(params: { range?: string; siteId?: string } = {}): Promise<ApiResponse<UnknownTrafficSummaryResponse>> {
     if (USE_MOCKS) {
       const includeClients =
-        currentAuthHeaders.role === "investigator" || currentAuthHeaders.role === "administrator";
+        currentAuthHeaders.role === "network_engineer" || currentAuthHeaders.role === "admin";
       return {
         data: getMockUnknownTrafficSummary(params.siteId || "default", includeClients),
         meta: buildMeta("unknown_flow_classifications", params.range || "24h"),
@@ -1680,7 +1688,7 @@ export const apiClient = {
   } = {}): Promise<ApiResponse<UnknownTrafficFlowsResponse>> {
     if (USE_MOCKS) {
       const maskClients =
-        currentAuthHeaders.role !== "investigator" && currentAuthHeaders.role !== "administrator";
+        currentAuthHeaders.role !== "network_engineer" && currentAuthHeaders.role !== "admin";
       return {
         data: getMockUnknownTrafficFlows(params.siteId || "default", params.reason || "", maskClients),
         meta: buildMeta("unknown_flow_classifications", params.range || "24h"),
@@ -1732,5 +1740,342 @@ export const apiClient = {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+
+  // ---- Phase 15 Auth, Users, Changes, Onboarding & Audit APIs ----
+
+  async getSetupStatus(): Promise<ApiResponse<{ needs_initial_setup: boolean; has_active_admin: boolean }>> {
+    if (USE_MOCKS) {
+      return {
+        data: { needs_initial_setup: false, has_active_admin: true },
+        meta: buildMeta("auth_service", "live"),
+      };
+    }
+    return fetchJson("/auth/setup-status", undefined, { scope: "global" });
+  },
+
+  async setupInitialAdmin(payload: {
+    setupToken: string;
+    username: string;
+    displayName: string;
+    password: string;
+  }): Promise<ApiResponse<{ user: any; csrf_token: string; permissions: string[] }>> {
+    return fetchJson(
+      "/auth/setup",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async login(payload: {
+    username: string;
+    password: string;
+    totpCode?: string;
+    recoveryCode?: string;
+  }): Promise<ApiResponse<{ requires_totp?: boolean; user?: any; csrf_token?: string; must_change_password?: boolean }>> {
+    return fetchJson(
+      "/auth/login",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async logout(): Promise<ApiResponse<{ ok: boolean }>> {
+    return fetchJson("/auth/logout", { method: "POST" }, { scope: "global" });
+  },
+
+  async getAuthMe(): Promise<
+    ApiResponse<{
+      user: any;
+      csrf_token: string | null;
+      permissions: string[];
+      viewer_sees_client_names: boolean;
+    }>
+  > {
+    return fetchJson("/auth/me", undefined, { scope: "global" });
+  },
+
+  async changePassword(payload: {
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<ApiResponse<{ ok: boolean }>> {
+    if (USE_MOCKS) return { data: { ok: true }, meta: buildMeta("auth_service", "live") };
+    return fetchJson(
+      "/auth/change-password",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async getSessions(): Promise<ApiResponse<any[]>> {
+    if (USE_MOCKS) return { data: [], meta: buildMeta("auth_service", "live") };
+    return fetchJson("/auth/sessions", undefined, { scope: "global" });
+  },
+
+  async revokeSession(prefix: string): Promise<ApiResponse<{ ok: boolean }>> {
+    if (USE_MOCKS) return { data: { ok: true }, meta: buildMeta("auth_service", "live") };
+    return fetchJson(
+      `/auth/sessions/${encodeURIComponent(prefix)}`,
+      { method: "DELETE" },
+      { scope: "global" }
+    );
+  },
+
+  async enrolTotp(): Promise<ApiResponse<{ secret: string; otpauth_uri: string }>> {
+    if (USE_MOCKS) {
+      return {
+        data: { secret: "JBSWY3DPEHPK3PXP", otpauth_uri: "otpauth://totp/UniFi:admin?secret=JBSWY3DPEHPK3PXP" },
+        meta: buildMeta("auth_service", "live"),
+      };
+    }
+    return fetchJson("/auth/totp/enrol", { method: "POST" }, { scope: "global" });
+  },
+
+  async verifyTotp(code: string): Promise<ApiResponse<{ recovery_codes: string[] }>> {
+    if (USE_MOCKS) {
+      return { data: { recovery_codes: ["ABCD-1234", "EFGH-5678"] }, meta: buildMeta("auth_service", "live") };
+    }
+    return fetchJson(
+      "/auth/totp/verify",
+      { method: "POST", body: JSON.stringify({ code }) },
+      { scope: "global" }
+    );
+  },
+
+  async getUsers(): Promise<ApiResponse<any[]>> {
+    if (USE_MOCKS) {
+      return {
+        data: [
+          { id: "usr-01", username: "admin.one", display_name: "Primary Admin", role: "admin", disabled: 0, totp_enabled: 1, assignments: [] },
+          { id: "usr-02", username: "r.sharma", display_name: "R. Sharma", role: "network_engineer", disabled: 0, totp_enabled: 0, assignments: [{ device_id: "ctrl-primary", level: "manage" }] },
+          { id: "usr-03", username: "v.patel", display_name: "V. Patel", role: "viewer", disabled: 0, totp_enabled: 0, assignments: [{ device_id: "ctrl-primary", level: "view" }] },
+        ],
+        meta: buildMeta("user_management", "live"),
+      };
+    }
+    return fetchJson("/admin/users", undefined, { scope: "global" });
+  },
+
+  async createUser(payload: {
+    username: string;
+    displayName: string;
+    role: string;
+    password: string;
+    mustChangePassword?: boolean;
+  }): Promise<ApiResponse<any>> {
+    return fetchJson(
+      "/admin/users",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async updateUser(
+    id: string,
+    payload: { role?: string; displayName?: string; disabled?: boolean }
+  ): Promise<ApiResponse<any>> {
+    return fetchJson(
+      `/admin/users/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async resetUserPassword(id: string, tempPassword: string): Promise<ApiResponse<any>> {
+    return fetchJson(
+      `/admin/users/${encodeURIComponent(id)}/reset-password`,
+      { method: "POST", body: JSON.stringify({ tempPassword }) },
+      { scope: "global" }
+    );
+  },
+
+  async setUserAssignments(
+    id: string,
+    assignments: Array<{ device_id: string; level: "view" | "manage" }>
+  ): Promise<ApiResponse<any>> {
+    return fetchJson(
+      `/admin/users/${encodeURIComponent(id)}/assignments`,
+      { method: "PUT", body: JSON.stringify({ assignments }) },
+      { scope: "global" }
+    );
+  },
+
+  async getAdminSettings(): Promise<ApiResponse<Record<string, unknown>>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          CONTROLLER_WRITES_ENABLED: false,
+          VIEWER_SEES_CLIENT_NAMES: false,
+          ALLOW_PUBLIC_CONTROLLER_HOSTS: false,
+          AUDIT_RETENTION_DAYS: 365,
+        },
+        meta: buildMeta("system_settings", "live"),
+      };
+    }
+    return fetchJson("/admin/settings", undefined, { scope: "global" });
+  },
+
+  async updateAdminSettings(payload: Record<string, unknown>): Promise<ApiResponse<Record<string, unknown>>> {
+    return fetchJson(
+      "/admin/settings",
+      { method: "PUT", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async inspectDeviceCert(base_url: string): Promise<ApiResponse<{ sha256_fingerprint: string; subject: string; issuer: string; valid_to: string }>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          sha256_fingerprint: "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+          subject: "CN=unifi.local",
+          issuer: "CN=unifi.local",
+          valid_to: "2027-12-31T23:59:59Z",
+        },
+        meta: buildMeta("tls_inspect", "live"),
+      };
+    }
+    return fetchJson(
+      "/admin/devices/inspect-cert",
+      { method: "POST", body: JSON.stringify({ base_url }) },
+      { scope: "global" }
+    );
+  },
+
+  async probeDeviceCapabilities(payload: Record<string, unknown>): Promise<ApiResponse<any>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          reachable: true,
+          checks: {
+            health: { status: "pass" },
+            clients: { status: "pass" },
+            networks: { status: "pass" },
+            dpi: { status: "pass" },
+            flows: { status: "pass" },
+            syslog: { status: "pass" },
+            ports: { status: "pass" },
+            writes: { status: "warning", reason: "Disabled until enabled by Admin" },
+          },
+        },
+        meta: buildMeta("capability_probe", "live"),
+      };
+    }
+    return fetchJson(
+      "/admin/devices/probe",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async getChangeCatalog(deviceId?: string | null): Promise<ApiResponse<any>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          global_writes_enabled: false,
+          device_writes_enabled: false,
+          actions: [
+            { action: "unifi_device_rename", label: "Rename UniFi Device", risk: "low", reversible: true, enabled: false, disabled_reason: "Controller writes disabled" },
+            { action: "client_alias_set", label: "Set Client Alias", risk: "low", reversible: true, enabled: false, disabled_reason: "Controller writes disabled" },
+            { action: "client_fixed_ip_set", label: "Set Client Fixed IP", risk: "medium", reversible: true, enabled: false, disabled_reason: "Controller writes disabled" },
+            { action: "switch_port_profile_set", label: "Set Switch Port VLAN / Profile", risk: "high", reversible: true, enabled: false, disabled_reason: "Controller writes disabled" },
+            { action: "switch_port_state_set", label: "Enable / Disable Switch Port", risk: "high", reversible: true, enabled: false, disabled_reason: "Controller writes disabled" },
+            { action: "unifi_device_restart", label: "Restart Adopted UniFi Device", risk: "high", reversible: false, enabled: false, disabled_reason: "Controller writes disabled" },
+          ],
+        },
+        meta: buildMeta("change_management", "live"),
+      };
+    }
+    const qs = deviceId ? `?managedDeviceId=${encodeURIComponent(deviceId)}` : "";
+    return fetchJson(`/changes/catalog${qs}`, undefined, { scope: "global" });
+  },
+
+  async previewChange(payload: {
+    device_id?: string | null;
+    action: string;
+    params: Record<string, unknown>;
+  }): Promise<ApiResponse<any>> {
+    return fetchJson(
+      "/changes/preview",
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async confirmChange(
+    changeId: string,
+    payload: { typed_confirmation?: string; password?: string } = {}
+  ): Promise<ApiResponse<any>> {
+    return fetchJson(
+      `/changes/${encodeURIComponent(changeId)}/confirm`,
+      { method: "POST", body: JSON.stringify(payload) },
+      { scope: "global" }
+    );
+  },
+
+  async cancelChange(changeId: string): Promise<ApiResponse<any>> {
+    return fetchJson(
+      `/changes/${encodeURIComponent(changeId)}/cancel`,
+      { method: "POST", body: JSON.stringify({}) },
+      { scope: "global" }
+    );
+  },
+
+  async listChanges(deviceId?: string | null): Promise<ApiResponse<any[]>> {
+    if (USE_MOCKS) return { data: [], meta: buildMeta("change_management", "live") };
+    const qs = deviceId ? `?managedDeviceId=${encodeURIComponent(deviceId)}` : "";
+    return fetchJson(`/changes${qs}`, undefined, { scope: "global" });
+  },
+
+  async getAuditLogs(params: Record<string, string | number | undefined> = {}): Promise<ApiResponse<{ total: number; entries: any[] }>> {
+    if (USE_MOCKS) {
+      return {
+        data: {
+          total: 1,
+          entries: [
+            {
+              id: 1,
+              ts: "2026-12-17T06:00:00.000Z",
+              user_id: "usr-01",
+              username: "admin.one",
+              role: "admin",
+              action: "login_success",
+              target_type: "session",
+              target_id: "sess-1",
+              device_id: null,
+              result: "success",
+              reason_code: null,
+              change_id: null,
+              detail: {},
+              source_ip: "127.0.0.1",
+              row_hash: "mockhash",
+            },
+          ],
+        },
+        meta: buildMeta("audit_log", "live"),
+      };
+    }
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== "") qs.set(k, String(v));
+    }
+    const q = qs.toString();
+    return fetchJson(`/audit${q ? `?${q}` : ""}`, undefined, { scope: "global" });
+  },
+
+  async verifyAuditChain(): Promise<ApiResponse<{ ok: boolean; checked: number; broken_id?: number | null }>> {
+    if (USE_MOCKS) {
+      return { data: { ok: true, checked: 1 }, meta: buildMeta("audit_log", "live") };
+    }
+    return fetchJson("/audit/verify", { method: "POST" }, { scope: "global" });
+  },
+
+  getAuditExportUrl(params: Record<string, string | undefined> = {}): string {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v) qs.set(k, v);
+    }
+    const q = qs.toString();
+    return `${API_BASE}/audit/export${q ? `?${q}` : ""}`;
   },
 };

@@ -1,11 +1,16 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { pathToFileURL, URL } from "node:url";
 import zlib from "node:zlib";
+import { AuditLogService } from "./audit_log.mjs";
+import { AuthService, mapLegacyRole, PHASE15_ROLES } from "./auth_service.mjs";
 import { CACHE_TTL_POLICY_MS, computeEtag, ResponseCache } from "./cache.mjs";
+import { ChangeManagementService } from "./change_service.mjs";
 import { ScheduledCollector } from "./collector.mjs";
+import { CredentialCipher } from "./credentials.mjs";
 import { HistoryStore, resolveTimeWindow } from "./db/sqlite_store.mjs";
 import { DnsResolverIngestor } from "./dns_ingestor.mjs";
 import { loadRootEnv, parseVerifyTls } from "./env.mjs";
@@ -137,12 +142,37 @@ function readBinaryBody(req, maxBytes = 50 * 1024 * 1024) {
 }
 
 const BACKEND_ROLE_PERMS = {
-  viewer: new Set(["view_overview"]),
-  network_operator: new Set(["view_overview", "view_network", "view_dns_metadata"]),
-  investigator: new Set(["view_overview", "view_network", "view_dns_metadata", "view_packet_headers", "export_pcap"]),
-  security_analyst: new Set(["view_overview", "view_network", "view_endpoint", "view_dns_metadata", "view_packet_headers", "manage_alerts"]),
-  administrator: new Set(["view_overview", "view_network", "view_endpoint", "view_dns_metadata", "manage_capture_policy", "manage_users", "manage_devices", "view_audit"]),
-  auditor: new Set(["view_overview", "view_audit"]),
+  viewer: new Set(["view_overview", "view_network", "view_alerts", "export_aggregate"]),
+  network_engineer: new Set([
+    "view_overview",
+    "view_network",
+    "view_client_details",
+    "view_dns_metadata",
+    "view_packet_headers",
+    "export_pcap",
+    "view_endpoint",
+    "manage_alerts",
+    "apply_changes",
+    "view_own_audit",
+    "export_reports",
+  ]),
+  admin: new Set([
+    "view_overview",
+    "view_network",
+    "view_client_details",
+    "view_dns_metadata",
+    "view_packet_headers",
+    "export_pcap",
+    "view_endpoint",
+    "manage_alerts",
+    "apply_changes",
+    "manage_capture_policy",
+    "manage_users",
+    "manage_devices",
+    "view_audit",
+    "manage_settings",
+    "export_reports",
+  ]),
 };
 
 function sendPublicJson(res, statusCode, payload, config, { maxAgeSec = 0, extraHeaders = {} } = {}) {
@@ -195,6 +225,31 @@ export const PUBLIC_ROUTE_ALLOWLIST = new Set([
 
 export const REGISTERED_PROTECTED_ROUTES = [
   ["GET", "/api/v1/health"],
+  ["GET", "/api/v1/auth/me"],
+  ["POST", "/api/v1/auth/change-password"],
+  ["GET", "/api/v1/auth/sessions"],
+  ["DELETE", "/api/v1/auth/sessions/sess1234"],
+  ["POST", "/api/v1/auth/totp/enrol"],
+  ["POST", "/api/v1/auth/totp/verify"],
+  ["GET", "/api/v1/devices"],
+  ["GET", "/api/v1/admin/users"],
+  ["POST", "/api/v1/admin/users"],
+  ["PATCH", "/api/v1/admin/users/usr-1"],
+  ["DELETE", "/api/v1/admin/users/usr-1"],
+  ["POST", "/api/v1/admin/users/usr-1/reset-password"],
+  ["PUT", "/api/v1/admin/users/usr-1/assignments"],
+  ["GET", "/api/v1/admin/settings"],
+  ["PUT", "/api/v1/admin/settings"],
+  ["POST", "/api/v1/admin/devices/inspect-cert"],
+  ["POST", "/api/v1/admin/devices/probe"],
+  ["GET", "/api/v1/changes"],
+  ["GET", "/api/v1/changes/catalog"],
+  ["POST", "/api/v1/changes/preview"],
+  ["POST", "/api/v1/changes/chg-1/confirm"],
+  ["POST", "/api/v1/changes/chg-1/cancel"],
+  ["GET", "/api/v1/audit"],
+  ["GET", "/api/v1/audit/export"],
+  ["POST", "/api/v1/audit/verify"],
   ["GET", "/api/v1/diagnostics/performance"],
   ["GET", "/api/v1/users/me/preferences/selected-device"],
   ["PUT", "/api/v1/users/me/preferences/selected-device"],
@@ -291,13 +346,80 @@ export const REGISTERED_PROTECTED_ROUTES = [
   ["GET", "/api/v1/overview"],
 ];
 
-function getRequestRole(req) {
-  const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
-  const actor = String(req.headers["x-actor-name"] || rawRole || "operator").trim().slice(0, 64);
-  if (!rawRole) {
-    return { role: null, actor, hasExplicitRole: false };
+function parseCookies(req) {
+  const header = String(req.headers?.cookie || "");
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
   }
-  return { role: rawRole, actor, hasExplicitRole: true };
+  return out;
+}
+
+function isHttpsRequest(req) {
+  if (req.socket?.encrypted) return true;
+  return String(req.headers?.["x-forwarded-proto"] || "").toLowerCase() === "https";
+}
+
+function buildSessionCookie(sessionId, { req, maxAgeSec } = {}) {
+  const parts = [
+    `unifi_session=${encodeURIComponent(sessionId)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+  ];
+  if (isHttpsRequest(req)) parts.push("Secure");
+  if (Number.isFinite(maxAgeSec)) parts.push(`Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`);
+  return parts.join("; ");
+}
+
+function buildClearSessionCookie(req) {
+  const parts = ["unifi_session=", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
+  if (isHttpsRequest(req)) parts.push("Secure");
+  return parts.join("; ");
+}
+
+function getRequestContext(req) {
+  const forwarded = String(req.headers?.["x-forwarded-for"] || "").split(",")[0]?.trim();
+  const sourceIp = forwarded || req.socket?.remoteAddress || "unknown";
+  const userAgent = String(req.headers?.["user-agent"] || "").slice(0, 256);
+  const requestId = String(req.headers?.["x-request-id"] || crypto.randomUUID()).slice(0, 64);
+  return { sourceIp, userAgent, requestId };
+}
+
+function sanitizeUser(user) {
+  if (!user) return null;
+  return {
+    id: user.id,
+    username: user.username,
+    display_name: user.display_name ?? user.username,
+    role: user.role,
+    is_active: Boolean(user.is_active ?? 1),
+    totp_enabled: Boolean(user.totp_enabled),
+    must_change_password: Boolean(user.must_change_password),
+    last_login_at_utc: user.last_login_at_utc ?? null,
+  };
+}
+
+function getRequestRole(req) {
+  if (req.__auth) {
+    return {
+      role: req.__auth.role,
+      actor: req.__auth.actor,
+      user: req.__auth.user,
+      session: req.__auth.session,
+      hasExplicitRole: true,
+      isLegacyTest: Boolean(req.__auth.isLegacyTest),
+    };
+  }
+  return { role: null, actor: "anonymous", user: null, session: null, hasExplicitRole: false, isLegacyTest: false };
 }
 
 function requireAuthenticated(req) {
@@ -316,8 +438,7 @@ function requireAuthenticated(req) {
 }
 
 function requirePermission(req, allowedPerms) {
-  const ctx = getRequestRole(req);
-  if (!ctx.hasExplicitRole) return ctx;
+  const ctx = requireAuthenticated(req);
   const perms = BACKEND_ROLE_PERMS[ctx.role];
   if (!perms) {
     const err = new Error(`Unknown role '${ctx.role}'`);
@@ -491,6 +612,10 @@ export function createRequestHandler({
   publicDisplay = null,
   getDisplayConfig = () => readDisplayExposureConfig(process.env),
   allowPrivateControllerTests = false,
+  allowLegacyHeaderAuthForTests = false,
+  auditLog = new AuditLogService(store),
+  authService = null,
+  changeService = null,
   getClient = () => getClientFromEnv(),
   getLocalClient = () => getLocalClientFromEnv(),
 }) {
@@ -546,15 +671,56 @@ export function createRequestHandler({
     return getLocalClient();
   }
 
+  const resolvedAuditLog = auditLog;
+  const resolvedAuthService =
+    authService ||
+    new AuthService(store, {
+      cipher: store.registry?.cipher || new CredentialCipher({ env: process.env }),
+      auditLog: resolvedAuditLog,
+      env: process.env,
+    });
+  const resolvedChangeService =
+    changeService ||
+    new ChangeManagementService(store, {
+      authService: resolvedAuthService,
+      auditLog: resolvedAuditLog,
+      deviceRegistry: store.registry,
+      env: process.env,
+    });
+
+  function isViewerClientNamesEnabled() {
+    const row = store.db
+      .prepare("SELECT value FROM system_settings WHERE key = 'VIEWER_SEES_CLIENT_NAMES'")
+      .get();
+    if (row) return String(row.value).toLowerCase() === "true";
+    return String(process.env.VIEWER_SEES_CLIENT_NAMES || "false").trim().toLowerCase() === "true";
+  }
+
+  function requireClientDetailsAccess(req) {
+    const ctx = requireAuthenticated(req);
+    if (ctx.role === "viewer" && !isViewerClientNamesEnabled()) {
+      const err = new Error("Forbidden: Viewer role cannot access per-client details");
+      err.statusCode = 403;
+      throw err;
+    }
+    return ctx;
+  }
+
+  function canAccessDevice(req, deviceId, level = "view") {
+    const ctx = getRequestRole(req);
+    if (ctx.isLegacyTest) return true;
+    return resolvedAuthService.canAccessDevice(ctx.user, deviceId, level);
+  }
+
   function resolveManagedDeviceContext(req, url) {
     const requestedId = String(
       url.searchParams.get("managedDeviceId") || req.headers["x-managed-device-id"] || ""
     ).trim();
-    const { actor } = getRequestRole(req);
+    const { actor, role } = getRequestRole(req);
 
     if (requestedId) {
       const dev = store.registry.getDevice(requestedId);
-      if (!dev) {
+      if (!dev || !canAccessDevice(req, dev.id, "view") || (dev.disabled && role !== "admin")) {
         const err = new Error(`Managed device '${requestedId}' not found`);
         err.statusCode = 404;
         throw err;
@@ -570,18 +736,29 @@ export function createRequestHandler({
     const pref = store.registry.getSelectedDevicePreference(actor);
     if (pref?.selected_controller_id) {
       const prefDev = store.registry.getDevice(pref.selected_controller_id);
-      if (prefDev && prefDev.enabled) {
+      if (prefDev && prefDev.enabled && !prefDev.disabled && canAccessDevice(req, prefDev.id, "view")) {
         return { controllerId: prefDev.id, device: prefDev };
       }
     }
 
-    const defaultDev = store.registry.getDefaultEnabledDevice();
-    if (defaultDev) {
-      return { controllerId: defaultDev.id, device: defaultDev };
+    const allEnabled = store.registry
+      .listDevices({ includeDisabled: false })
+      .filter((d) => !d.disabled && canAccessDevice(req, d.id, "view"));
+    if (allEnabled.length > 0) {
+      const def = allEnabled.find((d) => d.is_default) || allEnabled[0];
+      return { controllerId: def.id, device: def };
     }
 
     const anyRegistered = store.registry.listDevices({ includeDisabled: true });
     if (anyRegistered.length > 0) {
+      const hasAnyAccessible = anyRegistered.some((d) => canAccessDevice(req, d.id, "view"));
+      if (!hasAnyAccessible && role !== "admin") {
+        const err = new Error(
+          "No UniFi controllers are assigned to your account. Ask an Admin to assign a device."
+        );
+        err.statusCode = 403;
+        throw err;
+      }
       const err = new Error(
         "No enabled managed UniFi controller is configured. Enable a controller in Administration -> Device Management."
       );
@@ -806,8 +983,605 @@ export function createRequestHandler({
         }
       }
 
+      const reqCtx = getRequestContext(req);
+
+      // ---- Phase 15 Public Auth Endpoints (setup-status, setup, login, logout) ----
+      if (pathname === "/api/v1/auth/setup-status" && req.method === "GET") {
+        return sendJson(res, 200, {
+          data: resolvedAuthService.getSetupStatus(),
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/setup" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const createdUser = resolvedAuthService.createInitialAdmin(
+          {
+            setupToken: body?.setupToken ?? body?.setup_token,
+            username: body?.username,
+            displayName: body?.displayName ?? body?.display_name,
+            password: body?.password,
+          },
+          reqCtx
+        );
+        const session = resolvedAuthService.createSession(createdUser, reqCtx);
+        res.setHeader(
+          "Set-Cookie",
+          buildSessionCookie(session.id, {
+            req,
+            maxAgeSec: resolvedAuthService.sessionAbsoluteHours * 3600,
+          })
+        );
+        return sendJson(res, 201, {
+          data: {
+            user: sanitizeUser(createdUser),
+            csrf_token: session.csrf_token,
+            permissions: Array.from(BACKEND_ROLE_PERMS[createdUser.role] || []),
+          },
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/login" && req.method === "POST") {
+        const body = await readJsonBody(req);
+        const loginRes = resolvedAuthService.login(
+          {
+            username: body?.username,
+            password: body?.password,
+            totpCode: body?.totpCode ?? body?.totp_code ?? null,
+            recoveryCode: body?.recoveryCode ?? body?.recovery_code ?? null,
+          },
+          reqCtx
+        );
+        if (loginRes.requires_totp) {
+          return sendJson(res, 200, {
+            data: { requires_totp: true },
+            meta: buildMeta("auth_service", new Date().toISOString()),
+          });
+        }
+        res.setHeader(
+          "Set-Cookie",
+          buildSessionCookie(loginRes.session.id, {
+            req,
+            maxAgeSec: resolvedAuthService.sessionAbsoluteHours * 3600,
+          })
+        );
+        return sendJson(res, 200, {
+          data: {
+            user: sanitizeUser(loginRes.user),
+            csrf_token: loginRes.session.csrf_token,
+            must_change_password: Boolean(loginRes.user.must_change_password),
+            permissions: Array.from(BACKEND_ROLE_PERMS[loginRes.user.role] || []),
+          },
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/logout" && req.method === "POST") {
+        const cookies = parseCookies(req);
+        if (cookies.unifi_session) {
+          resolvedAuthService.logout(cookies.unifi_session, reqCtx);
+        }
+        res.setHeader("Set-Cookie", buildClearSessionCookie(req));
+        return sendJson(res, 200, {
+          data: { ok: true },
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
       // Every route outside the explicit public allow-list requires valid authentication
+      const cookies = parseCookies(req);
+      if (cookies.unifi_session) {
+        const authed = resolvedAuthService.authenticateSession(cookies.unifi_session, reqCtx);
+        if (!authed) {
+          res.setHeader("Set-Cookie", buildClearSessionCookie(req));
+        } else {
+          req.__auth = {
+            user: authed.user,
+            session: authed.session,
+            role: authed.user.role,
+            actor: authed.user.username,
+            isLegacyTest: false,
+          };
+          if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+            const csrfHeader = String(req.headers["x-csrf-token"] || "");
+            const expected = String(authed.session.csrf_token || "");
+            const a = Buffer.from(csrfHeader, "utf8");
+            const b = Buffer.from(expected, "utf8");
+            if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+              resolvedAuditLog.record({
+                userId: authed.user.id,
+                username: authed.user.username,
+                role: authed.user.role,
+                action: "csrf_validation_failed",
+                targetType: "http_request",
+                targetId: pathname,
+                result: "denied",
+                reasonCode: "csrf_invalid",
+                ...reqCtx,
+              });
+              return sendJson(res, 403, { error: "Invalid or missing CSRF token" });
+            }
+          }
+        }
+      } else if (allowLegacyHeaderAuthForTests && req.headers["x-user-role"]) {
+        const rawRole = String(req.headers["x-user-role"] || "").trim().toLowerCase();
+        const mappedRole = mapLegacyRole(rawRole) || rawRole;
+        const actor = String(req.headers["x-actor-name"] || rawRole || "operator")
+          .trim()
+          .slice(0, 64);
+        req.__auth = {
+          user: { id: actor, username: actor, role: mappedRole, isLegacyTest: true },
+          session: null,
+          role: mappedRole,
+          actor,
+          isLegacyTest: true,
+        };
+      }
       requireAuthenticated(req);
+
+      // ---- Phase 15 Authenticated Account & Self-Service Routes ----
+      if (pathname === "/api/v1/auth/me" && req.method === "GET") {
+        const authCtx = getRequestRole(req);
+        return sendJson(res, 200, {
+          data: {
+            user: sanitizeUser(authCtx.user),
+            csrf_token: authCtx.session?.csrf_token ?? null,
+            permissions: Array.from(BACKEND_ROLE_PERMS[authCtx.role] || []),
+            viewer_sees_client_names: isViewerClientNamesEnabled(),
+          },
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/change-password" && req.method === "POST") {
+        const authCtx = requireAuthenticated(req);
+        const body = await readJsonBody(req);
+        const result = resolvedAuthService.changeOwnPassword(
+          {
+            user: authCtx.user,
+            currentPassword: body?.currentPassword ?? body?.current_password,
+            newPassword: body?.newPassword ?? body?.new_password,
+          },
+          reqCtx
+        );
+        return sendJson(res, 200, {
+          data: result,
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/sessions" && req.method === "GET") {
+        const authCtx = requireAuthenticated(req);
+        const sessions = resolvedAuthService.listSessions(authCtx.user.id);
+        return sendJson(res, 200, {
+          data: sessions,
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname.startsWith("/api/v1/auth/sessions/") && req.method === "DELETE") {
+        const authCtx = requireAuthenticated(req);
+        const prefix = decodeURIComponent(pathname.slice("/api/v1/auth/sessions/".length));
+        const revoked = resolvedAuthService.revokeSessionByPrefix(
+          prefix,
+          { actor: authCtx.user, targetUserId: authCtx.user.id },
+          reqCtx
+        );
+        return sendJson(res, 200, {
+          data: revoked,
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/totp/enrol" && req.method === "POST") {
+        const authCtx = requireAuthenticated(req);
+        const enrolment = resolvedAuthService.enrolTotp(authCtx.user, reqCtx);
+        return sendJson(res, 200, {
+          data: enrolment,
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/auth/totp/verify" && req.method === "POST") {
+        const authCtx = requireAuthenticated(req);
+        const body = await readJsonBody(req);
+        const verified = resolvedAuthService.verifyAndEnableTotp(
+          authCtx.user,
+          body?.code,
+          reqCtx
+        );
+        return sendJson(res, 200, {
+          data: verified,
+          meta: buildMeta("auth_service", new Date().toISOString()),
+        });
+      }
+
+      // ---- Phase 15 Assigned Device Switcher List ----
+      if (pathname === "/api/v1/devices" && req.method === "GET" && url.searchParams.get("scope") === "assigned") {
+        const authCtx = requireAuthenticated(req);
+        const allDevs = store.registry
+          .listDevices({ includeDisabled: authCtx.role === "admin" })
+          .filter((d) => !d.disabled && canAccessDevice(req, d.id, "view"));
+        return sendJson(res, 200, {
+          data: allDevs,
+          meta: buildMeta("managed_devices", new Date().toISOString()),
+        });
+      }
+
+      // ---- Phase 15 Admin Users, Assignments & Settings ----
+      if (pathname === "/api/v1/admin/users") {
+        const authCtx = requirePermission(req, ["manage_users"]);
+        if (req.method === "POST") {
+          const body = await readJsonBody(req);
+          const created = resolvedAuthService.createUser(
+            {
+              username: body?.username,
+              displayName: body?.displayName ?? body?.display_name,
+              role: body?.role,
+              password: body?.password,
+              mustChangePassword: Boolean(body?.mustChangePassword ?? body?.must_change_password),
+            },
+            authCtx.user,
+            reqCtx
+          );
+          return sendJson(res, 201, {
+            data: created,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        return sendJson(res, 200, {
+          data: resolvedAuthService.listUsers(),
+          meta: buildMeta("user_management", new Date().toISOString()),
+        });
+      }
+
+      if (pathname.startsWith("/api/v1/admin/users/")) {
+        const authCtx = requirePermission(req, ["manage_users"]);
+        const rest = pathname.slice("/api/v1/admin/users/".length);
+        const parts = rest.split("/").filter(Boolean);
+        const targetUserId = decodeURIComponent(parts[0] || "");
+        if (!targetUserId) {
+          return sendJson(res, 400, { error: "Missing user ID" });
+        }
+        if (parts.length === 1 && req.method === "PATCH") {
+          const body = await readJsonBody(req);
+          const updated = resolvedAuthService.updateUser(
+            targetUserId,
+            {
+              role: body?.role,
+              displayName: body?.displayName ?? body?.display_name,
+              disabled: body?.disabled,
+            },
+            authCtx.user,
+            reqCtx
+          );
+          return sendJson(res, 200, {
+            data: updated,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        if (parts.length === 1 && req.method === "DELETE") {
+          const removed = resolvedAuthService.deleteUser(targetUserId, authCtx.user, reqCtx);
+          return sendJson(res, 200, {
+            data: removed,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        if (parts.length === 2 && parts[1] === "reset-password" && req.method === "POST") {
+          const body = await readJsonBody(req);
+          const resetRes = resolvedAuthService.resetUserPassword(
+            targetUserId,
+            body?.tempPassword ?? body?.temp_password ?? body?.password,
+            authCtx.user,
+            reqCtx
+          );
+          return sendJson(res, 200, {
+            data: resetRes,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        if (parts.length === 2 && parts[1] === "assignments" && req.method === "PUT") {
+          const body = await readJsonBody(req);
+          const assignments = Array.isArray(body?.assignments) ? body.assignments : [];
+          const saved = resolvedAuthService.setUserAssignments(
+            targetUserId,
+            assignments,
+            authCtx.user,
+            reqCtx
+          );
+          return sendJson(res, 200, {
+            data: saved,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        if (parts.length === 2 && parts[1] === "sessions" && req.method === "GET") {
+          return sendJson(res, 200, {
+            data: resolvedAuthService.listSessions(targetUserId),
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+        if (parts.length === 3 && parts[1] === "sessions" && req.method === "DELETE") {
+          const prefix = decodeURIComponent(parts[2] || "");
+          const revoked = resolvedAuthService.revokeSessionByPrefix(
+            prefix,
+            { actor: authCtx.user, targetUserId },
+            reqCtx
+          );
+          return sendJson(res, 200, {
+            data: revoked,
+            meta: buildMeta("user_management", new Date().toISOString()),
+          });
+        }
+      }
+
+      if (pathname === "/api/v1/admin/settings") {
+        const authCtx = requirePermission(req, ["manage_settings"]);
+        if (req.method === "PUT") {
+          const body = await readJsonBody(req);
+          const nowIso = new Date().toISOString();
+          const upsert = store.db.prepare(`
+            INSERT INTO system_settings (key, value, updated_by, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+              value = excluded.value,
+              updated_by = excluded.updated_by,
+              updated_at = excluded.updated_at
+          `);
+          const allowedKeys = [
+            "CONTROLLER_WRITES_ENABLED",
+            "VIEWER_SEES_CLIENT_NAMES",
+            "ALLOW_PUBLIC_CONTROLLER_HOSTS",
+            "AUDIT_RETENTION_DAYS",
+          ];
+          const updated = {};
+          for (const key of allowedKeys) {
+            if (body && Object.prototype.hasOwnProperty.call(body, key)) {
+              const val = String(body[key]);
+              upsert.run(key, val, authCtx.user.id, nowIso);
+              updated[key] = val;
+            }
+          }
+          resolvedAuditLog.record({
+            userId: authCtx.user.id,
+            username: authCtx.user.username,
+            role: authCtx.role,
+            action: "admin_settings_update",
+            targetType: "system_settings",
+            targetId: Object.keys(updated).join(",") || "none",
+            result: "success",
+            detail: { updated },
+            ...reqCtx,
+          });
+          return sendJson(res, 200, {
+            data: updated,
+            meta: buildMeta("system_settings", nowIso),
+          });
+        }
+        const rows = store.db.prepare("SELECT key, value, updated_at FROM system_settings").all();
+        const settingsMap = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+        return sendJson(res, 200, {
+          data: {
+            CONTROLLER_WRITES_ENABLED: resolvedChangeService.isGlobalControllerWritesEnabled(),
+            VIEWER_SEES_CLIENT_NAMES: isViewerClientNamesEnabled(),
+            ALLOW_PUBLIC_CONTROLLER_HOSTS:
+              String(settingsMap.ALLOW_PUBLIC_CONTROLLER_HOSTS || process.env.ALLOW_PUBLIC_CONTROLLER_HOSTS || "false")
+                .toLowerCase() === "true",
+            AUDIT_RETENTION_DAYS: Number(
+              settingsMap.AUDIT_RETENTION_DAYS || process.env.AUDIT_RETENTION_DAYS || 365
+            ),
+          },
+          meta: buildMeta("system_settings", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/admin/devices/inspect-cert" && req.method === "POST") {
+        const authCtx = requirePermission(req, ["manage_devices"]);
+        connectionTestRateLimiter.check(authCtx.actor);
+        const body = await readJsonBody(req);
+        const cert = await store.registry.inspectTlsFingerprint(body?.base_url, {
+          allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+        });
+        resolvedAuditLog.record({
+          userId: authCtx.user.id,
+          username: authCtx.user.username,
+          role: authCtx.role,
+          action: "device_cert_inspect",
+          targetType: "managed_device",
+          targetId: String(body?.base_url || "").slice(0, 128),
+          result: "success",
+          detail: { sha256_fingerprint: cert.sha256_fingerprint },
+          ...reqCtx,
+        });
+        return sendJson(res, 200, {
+          data: cert,
+          meta: buildMeta("tls_inspect", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/admin/devices/probe" && req.method === "POST") {
+        const authCtx = requirePermission(req, ["manage_devices"]);
+        connectionTestRateLimiter.check(authCtx.actor);
+        const body = await readJsonBody(req);
+        const probe = await store.registry.probeCapabilities({
+          ...(body || {}),
+          allowPrivateOpts: allowPrivateControllerTests ? { allowLoopback: true } : {},
+        });
+        resolvedAuditLog.record({
+          userId: authCtx.user.id,
+          username: authCtx.user.username,
+          role: authCtx.role,
+          action: "device_capability_probe",
+          targetType: "managed_device",
+          targetId: String(body?.id || body?.base_url || "new").slice(0, 128),
+          result: probe.reachable ? "success" : "failure",
+          detail: { reachable: probe.reachable, checks: probe.checks },
+          ...reqCtx,
+        });
+        return sendJson(res, 200, {
+          data: probe,
+          meta: buildMeta("capability_probe", new Date().toISOString()),
+        });
+      }
+
+      // ---- Phase 15 Two-Step Change Confirmation & Controller Change Actions ----
+      if (pathname === "/api/v1/changes/catalog" && req.method === "GET") {
+        const authCtx = requireAuthenticated(req);
+        const devId = url.searchParams.get("managedDeviceId") || null;
+        if (devId && !canAccessDevice(req, devId, "view")) {
+          return sendJson(res, 404, { error: `Managed device '${devId}' not found` });
+        }
+        return sendJson(res, 200, {
+          data: resolvedChangeService.getCatalog({ user: authCtx.user, deviceId: devId }),
+          meta: buildMeta("change_management", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/changes/preview" && req.method === "POST") {
+        const authCtx = requireAuthenticated(req);
+        const body = await readJsonBody(req);
+        const preview = await resolvedChangeService.previewChange(
+          {
+            user: authCtx.user,
+            deviceId: body?.device_id ?? body?.managedDeviceId ?? null,
+            action: body?.action,
+            params: body?.params || {},
+          },
+          reqCtx
+        );
+        return sendJson(res, 200, {
+          data: preview,
+          meta: buildMeta("change_management", new Date().toISOString()),
+        });
+      }
+
+      if (pathname === "/api/v1/changes" && req.method === "GET") {
+        const authCtx = requireAuthenticated(req);
+        const devId = url.searchParams.get("managedDeviceId") || null;
+        const limitRaw = Number(url.searchParams.get("limit") || "50");
+        const list = resolvedChangeService.listChanges({
+          user: authCtx.user,
+          deviceId: devId,
+          limit: Number.isFinite(limitRaw) ? Math.min(Math.max(1, limitRaw), 200) : 50,
+        });
+        return sendJson(res, 200, {
+          data: list,
+          meta: buildMeta("change_management", new Date().toISOString()),
+        });
+      }
+
+      if (pathname.startsWith("/api/v1/changes/") && req.method === "POST") {
+        const authCtx = requireAuthenticated(req);
+        const rest = pathname.slice("/api/v1/changes/".length);
+        const parts = rest.split("/").filter(Boolean);
+        const changeId = decodeURIComponent(parts[0] || "");
+        const sub = parts[1];
+        if (sub === "confirm") {
+          const body = await readJsonBody(req);
+          const applied = await resolvedChangeService.confirmChange(
+            {
+              user: authCtx.user,
+              changeId,
+              typedConfirmation: body?.typed_confirmation ?? body?.typedConfirmation ?? null,
+              password: body?.password ?? null,
+            },
+            reqCtx
+          );
+          if (applied?.device_id) {
+            responseCache.invalidateMatching(`ctrl=${applied.device_id}`);
+          }
+          return sendJson(res, 200, {
+            data: applied,
+            meta: buildMeta("change_management", new Date().toISOString()),
+          });
+        }
+        if (sub === "cancel") {
+          const cancelled = resolvedChangeService.cancelChange(
+            { user: authCtx.user, changeId },
+            reqCtx
+          );
+          return sendJson(res, 200, {
+            data: cancelled,
+            meta: buildMeta("change_management", new Date().toISOString()),
+          });
+        }
+      }
+
+      // ---- Phase 15 Tamper-Evident Audit Log ----
+      if (pathname === "/api/v1/audit" && req.method === "GET") {
+        const authCtx = requirePermission(req, ["view_audit", "view_own_audit"]);
+        const limitRaw = Number(url.searchParams.get("limit") || "100");
+        const offsetRaw = Number(url.searchParams.get("offset") || "0");
+        const logs = resolvedAuditLog.queryLogs({
+          callerRole: authCtx.role,
+          callerUserId: authCtx.user?.id ?? authCtx.actor,
+          userId: url.searchParams.get("userId") || undefined,
+          action: url.searchParams.get("action") || undefined,
+          result: url.searchParams.get("result") || undefined,
+          deviceId: url.searchParams.get("deviceId") || url.searchParams.get("managedDeviceId") || undefined,
+          from: url.searchParams.get("from") || undefined,
+          to: url.searchParams.get("to") || undefined,
+          search: url.searchParams.get("search") || undefined,
+          limit: Number.isFinite(limitRaw) ? limitRaw : 100,
+          offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+        });
+        return sendJson(res, 200, {
+          data: logs,
+          meta: buildMeta("audit_log", logs.entries[0]?.ts ?? null),
+        });
+      }
+
+      if (pathname === "/api/v1/audit/export" && req.method === "GET") {
+        const authCtx = requirePermission(req, ["view_audit"]);
+        const csv = resolvedAuditLog.exportCsv({
+          callerRole: authCtx.role,
+          callerUserId: authCtx.user?.id ?? authCtx.actor,
+          userId: url.searchParams.get("userId") || undefined,
+          action: url.searchParams.get("action") || undefined,
+          result: url.searchParams.get("result") || undefined,
+          deviceId: url.searchParams.get("deviceId") || undefined,
+          from: url.searchParams.get("from") || undefined,
+          to: url.searchParams.get("to") || undefined,
+          search: url.searchParams.get("search") || undefined,
+        });
+        resolvedAuditLog.record({
+          userId: authCtx.user?.id ?? null,
+          username: authCtx.actor,
+          role: authCtx.role,
+          action: "audit_export_csv",
+          targetType: "audit_log",
+          targetId: "csv",
+          result: "success",
+          ...reqCtx,
+        });
+        res.writeHead(200, {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": "attachment; filename=\"audit_log.csv\"",
+          "Cache-Control": "no-store",
+        });
+        res.end(csv);
+        return;
+      }
+
+      if (pathname === "/api/v1/audit/verify" && req.method === "POST") {
+        const authCtx = requirePermission(req, ["view_audit"]);
+        const verification = resolvedAuditLog.verifyChain();
+        resolvedAuditLog.record({
+          userId: authCtx.user?.id ?? null,
+          username: authCtx.actor,
+          role: authCtx.role,
+          action: "audit_chain_verify",
+          targetType: "audit_log",
+          targetId: "chain",
+          result: verification.ok ? "success" : "failure",
+          detail: verification,
+          ...reqCtx,
+        });
+        return sendJson(res, 200, {
+          data: verification,
+          meta: buildMeta("audit_log", new Date().toISOString()),
+        });
+      }
 
       if (pathname === "/api/v1/health") {
         const defaultCtrl = store.registry.getDefaultEnabledDevice();
@@ -888,10 +1662,12 @@ export function createRequestHandler({
           });
         }
         const includeDisabled = url.searchParams.get("includeDisabled") !== "false";
-        const devices = store.registry.listDevices({ includeDisabled });
-        const { actor } = getRequestRole(req);
+        const { actor, role } = getRequestRole(req);
+        const devices = store.registry
+          .listDevices({ includeDisabled })
+          .filter((d) => (!d.disabled || role === "admin") && canAccessDevice(req, d.id, "view"));
         const savedId = store.registry.getSelectedDevicePreference(actor)?.selected_controller_id ?? null;
-        const defaultDev = store.registry.getDefaultEnabledDevice();
+        const defaultDev = devices.find((d) => d.is_default && d.enabled) || devices.find((d) => d.enabled) || null;
         return sendJson(res, 200, {
           data: devices,
           meta: {
@@ -973,7 +1749,8 @@ export function createRequestHandler({
             });
           }
           const dev = store.registry.getDevice(targetId);
-          if (!dev) {
+          const { role } = getRequestRole(req);
+          if (!dev || !canAccessDevice(req, targetId, "view") || (dev.disabled && role !== "admin")) {
             return sendJson(res, 404, { error: `Managed device '${targetId}' not found` });
           }
           return sendJson(res, 200, {
@@ -1364,6 +2141,7 @@ export function createRequestHandler({
       }
 
       if (pathname === "/api/v1/traffic/top-talkers") {
+        requireClientDetailsAccess(req);
         return await sendCached(req, res, {
           key: `traffic:talkers:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.traffic,
@@ -1517,11 +2295,11 @@ export function createRequestHandler({
         const ctx = requirePermission(req, ["view_packet_headers", "manage_capture_policy"]);
         if (
           ctx.hasExplicitRole &&
-          ctx.role !== "investigator" &&
-          ctx.role !== "administrator"
+          ctx.role !== "network_engineer" &&
+          ctx.role !== "admin"
         ) {
           return sendJson(res, 403, {
-            error: `Forbidden: role '${ctx.role}' requires investigator or administrator access to promote rules`,
+            error: `Forbidden: role '${ctx.role}' requires network_engineer or admin access to promote rules`,
           });
         }
         const body = await readJsonBody(req);
@@ -1575,7 +2353,11 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/websites") {
         const ctx = getRequestRole(req);
-        const includeClients = !ctx.hasExplicitRole || ctx.role === "investigator" || ctx.role === "administrator";
+        const includeClients =
+          !ctx.hasExplicitRole ||
+          ctx.role === "network_engineer" ||
+          ctx.role === "admin" ||
+          (ctx.role === "viewer" && isViewerClientNamesEnabled());
         const clientFilter = url.searchParams.get("client") || "";
         if (clientFilter && !includeClients) {
           return sendJson(res, 403, {
@@ -1628,9 +2410,14 @@ export function createRequestHandler({
 
       if (pathname.startsWith("/api/v1/websites/") && pathname.endsWith("/clients")) {
         const ctx = getRequestRole(req);
-        if (ctx.hasExplicitRole && ctx.role !== "investigator" && ctx.role !== "administrator") {
+        if (
+          ctx.hasExplicitRole &&
+          ctx.role !== "network_engineer" &&
+          ctx.role !== "admin" &&
+          !(ctx.role === "viewer" && isViewerClientNamesEnabled())
+        ) {
           return sendJson(res, 403, {
-            error: `Forbidden: role '${ctx.role}' requires investigator or administrator access for domain client attribution`,
+            error: `Forbidden: role '${ctx.role}' requires network_engineer or admin access for domain client attribution`,
           });
         }
         const domain = decodeURIComponent(
@@ -1672,7 +2459,11 @@ export function createRequestHandler({
 
       if (pathname.startsWith("/api/v1/websites/")) {
         const ctx = getRequestRole(req);
-        const includeClients = !ctx.hasExplicitRole || ctx.role === "investigator" || ctx.role === "administrator";
+        const includeClients =
+          !ctx.hasExplicitRole ||
+          ctx.role === "network_engineer" ||
+          ctx.role === "admin" ||
+          (ctx.role === "viewer" && isViewerClientNamesEnabled());
         const domain = decodeURIComponent(pathname.slice("/api/v1/websites/".length));
         const bypass = url.searchParams.get("fresh") === "1";
         const win = resolveTimeWindow({
@@ -1712,9 +2503,14 @@ export function createRequestHandler({
 
       if (pathname.startsWith("/api/v1/clients/") && pathname.endsWith("/websites")) {
         const ctx = getRequestRole(req);
-        if (ctx.hasExplicitRole && ctx.role !== "investigator" && ctx.role !== "administrator") {
+        if (
+          ctx.hasExplicitRole &&
+          ctx.role !== "network_engineer" &&
+          ctx.role !== "admin" &&
+          !(ctx.role === "viewer" && isViewerClientNamesEnabled())
+        ) {
           return sendJson(res, 403, {
-            error: `Forbidden: role '${ctx.role}' requires investigator or administrator access for client website history`,
+            error: `Forbidden: role '${ctx.role}' requires network_engineer or admin access for client website history`,
           });
         }
         const clientId = decodeURIComponent(
@@ -1761,7 +2557,11 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/traffic/unknown/summary") {
         const ctx = getRequestRole(req);
-        const includeClients = !ctx.hasExplicitRole || ctx.role === "investigator" || ctx.role === "administrator";
+        const includeClients =
+          !ctx.hasExplicitRole ||
+          ctx.role === "network_engineer" ||
+          ctx.role === "admin" ||
+          (ctx.role === "viewer" && isViewerClientNamesEnabled());
         const bypass = url.searchParams.get("fresh") === "1";
         const win = resolveTimeWindow({
           range: url.searchParams.get("range") || "24h",
@@ -1791,7 +2591,11 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/traffic/unknown") {
         const ctx = getRequestRole(req);
-        const maskClients = ctx.hasExplicitRole && ctx.role !== "investigator" && ctx.role !== "administrator";
+        const maskClients =
+          ctx.hasExplicitRole &&
+          ctx.role !== "network_engineer" &&
+          ctx.role !== "admin" &&
+          !(ctx.role === "viewer" && isViewerClientNamesEnabled());
         const bypass = url.searchParams.get("fresh") === "1";
         const win = resolveTimeWindow({
           range: url.searchParams.get("range") || "24h",
@@ -1857,6 +2661,7 @@ export function createRequestHandler({
       }
 
       if (pathname.startsWith("/api/v1/traffic/clients/")) {
+        requireClientDetailsAccess(req);
         const clientId = decodeURIComponent(
           pathname.slice("/api/v1/traffic/clients/".length)
         );
@@ -1967,7 +2772,11 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/overview/top-usage") {
         const ctx = getRequestRole(req);
-        const includeUsers = !ctx.hasExplicitRole || ctx.role === "investigator" || ctx.role === "administrator";
+        const includeUsers =
+          !ctx.hasExplicitRole ||
+          ctx.role === "network_engineer" ||
+          ctx.role === "admin" ||
+          (ctx.role === "viewer" && isViewerClientNamesEnabled());
         const win = resolveTimeWindow({
           range: url.searchParams.get("range") || "24h",
           from: url.searchParams.get("from") || undefined,
@@ -2020,12 +2829,7 @@ export function createRequestHandler({
       }
 
       if (pathname.startsWith("/api/v1/overview/top-usage/users/")) {
-        const ctx = getRequestRole(req);
-        if (ctx.hasExplicitRole && ctx.role !== "investigator" && ctx.role !== "administrator") {
-          return sendJson(res, 403, {
-            error: `Forbidden: role '${ctx.role}' requires investigator or administrator access for per-user analytics`,
-          });
-        }
+        requireClientDetailsAccess(req);
         const clientId = decodeURIComponent(
           pathname.slice("/api/v1/overview/top-usage/users/".length)
         );
@@ -2580,6 +3384,7 @@ export function createRequestHandler({
       }
 
       if (pathname === "/api/v1/conversations") {
+        requireClientDetailsAccess(req);
         const win = resolveTimeWindow({
           range: url.searchParams.get("range") === "live" ? "15m" : url.searchParams.get("range") || "1h",
           from: url.searchParams.get("from") || undefined,
@@ -2656,6 +3461,7 @@ export function createRequestHandler({
       // ---- Phase 6: Flow Logs, System Log & Alert Management Endpoints ----
 
       if (pathname === "/api/v1/traffic/flows") {
+        requireClientDetailsAccess(req);
         const win = resolveTimeWindow({
           range: url.searchParams.get("range") || "1h",
           from: url.searchParams.get("from") || undefined,
@@ -2751,6 +3557,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/alerts/rules") {
         if (req.method === "PUT") {
+          const authCtx = requirePermission(req, ["manage_alerts"]);
           const body = await readJsonBody(req);
           if (!body?.rule_id) {
             return sendJson(res, 400, { error: "rule_id is required" });
@@ -2768,6 +3575,18 @@ export function createRequestHandler({
           if (!updated) {
             return sendJson(res, 404, { error: `Alert rule ${body.rule_id} not found` });
           }
+          resolvedAuditLog.record({
+            userId: authCtx.user?.id ?? null,
+            username: authCtx.actor,
+            role: authCtx.role,
+            action: "alert_rule_update",
+            targetType: "alert_rule",
+            targetId: String(body.rule_id),
+            deviceId: controllerId,
+            result: "success",
+            detail: { after: updated },
+            ...reqCtx,
+          });
         }
         return sendJson(res, 200, {
           data: store.queryAlertRules({ controllerId }),
@@ -2777,6 +3596,7 @@ export function createRequestHandler({
 
       if (pathname === "/api/v1/alerts") {
         if (req.method === "POST") {
+          const authCtx = requirePermission(req, ["manage_alerts"]);
           const body = await readJsonBody(req);
           if (!body?.id || !["open", "acknowledged", "resolved"].includes(body.status)) {
             return sendJson(res, 400, { error: "id and valid status (open|acknowledged|resolved) are required" });
@@ -2790,6 +3610,18 @@ export function createRequestHandler({
           if (!ok) {
             return sendJson(res, 404, { error: `Alert ${body.id} not found` });
           }
+          resolvedAuditLog.record({
+            userId: authCtx.user?.id ?? null,
+            username: authCtx.actor,
+            role: authCtx.role,
+            action: "alert_status_update",
+            targetType: "alert_event",
+            targetId: String(body.id),
+            deviceId: controllerId,
+            result: "success",
+            detail: { status: body.status, owner: body.owner ?? null },
+            ...reqCtx,
+          });
         }
         const statusFilter = url.searchParams.get("status") || undefined;
         const events = store.queryAlertEvents({ controllerId, status: statusFilter, limit: 100 });
@@ -3011,6 +3843,7 @@ export function createRequestHandler({
       }
 
       if (pathname === "/api/v1/inventory/clients") {
+        requireClientDetailsAccess(req);
         return await sendCached(req, res, {
           key: `inventory:clients:ctrl=${controllerId}:${url.searchParams.toString()}`,
           ttlMs: CACHE_TTL_POLICY_MS.inventory,
@@ -3141,6 +3974,7 @@ export function createRequestHandler({
             });
           }
           if (pathname === "/api/v1/clients") {
+            requireClientDetailsAccess(req);
             return await sendCached(req, res, {
               key: `live:clients:ctrl=${controllerId}:${snap.siteId}:${snap.observedAt}`,
               ttlMs: CACHE_TTL_POLICY_MS.live,
@@ -3278,6 +4112,7 @@ export function createRequestHandler({
       }
 
       if (pathname === "/api/v1/clients") {
+        requireClientDetailsAccess(req);
         return await sendCached(req, res, {
           key: `live:clients:ctrl=${controllerId}:${siteId}:fallback`,
           ttlMs: CACHE_TTL_POLICY_MS.live,
@@ -3354,8 +4189,17 @@ export function createRequestHandler({
     } catch (err) {
       recordCollectionError(requestedSite, err, activeControllerId);
       const status = err.statusCode || 502;
+      if (err.fields) {
+        return sendJson(res, status, {
+          error: "validation_failed",
+          message: err.message,
+          fields: err.fields,
+          ...(err.reasonCode ? { reason_code: err.reasonCode } : {}),
+        });
+      }
       return sendJson(res, status, {
         error: err.message || "Failed to query UniFi Integration API",
+        ...(err.reasonCode ? { reason_code: err.reasonCode } : {}),
       });
     }
   };
@@ -3401,6 +4245,21 @@ if (isEntryPoint) {
     maxFileBytes: Number(process.env.CAPTURE_MAX_FILE_BYTES || 50 * 1024 * 1024),
   });
 
+  const auditLog = new AuditLogService(store, {
+    retentionDays: Number(process.env.AUDIT_RETENTION_DAYS || 365),
+  });
+  const authService = new AuthService(store, {
+    cipher: store.registry?.cipher || new CredentialCipher({ env }),
+    auditLog,
+    env,
+  });
+  const changeService = new ChangeManagementService(store, {
+    authService,
+    auditLog,
+    deviceRegistry: store.registry,
+    env,
+  });
+
   const handler = createRequestHandler({
     store,
     orchestrator,
@@ -3408,6 +4267,10 @@ if (isEntryPoint) {
     overviewTopUsage,
     responseCache,
     perfTracker,
+    auditLog,
+    authService,
+    changeService,
+    allowLegacyHeaderAuthForTests: false,
     getDisplayConfig: () => readDisplayExposureConfig(loadRootEnv(ENV_PATH)),
     allowPrivateControllerTests: true,
   });
@@ -3434,8 +4297,15 @@ if (isEntryPoint) {
   server.listen(PORT, HOST, () => {
     const registeredCount = store.registry.listDevices({ includeDisabled: true }).length;
     console.log(
-      `UniFi Network Monitor backend (Phase 12) listening on http://${HOST}:${PORT} (${registeredCount} managed controller(s))`
+      `UniFi Network Monitor backend (Phase 15) listening on http://${HOST}:${PORT} (${registeredCount} managed controller(s))`
     );
+    const setupStatus = authService.getSetupStatus();
+    if (setupStatus.needs_initial_setup) {
+      const setupToken = authService.getPendingSetupToken();
+      console.log(
+        `[FIRST-RUN SETUP] No Admin account exists. Use one-time setup token on /login: ${setupToken}`
+      );
+    }
     if (bootstrapSummary?.imported?.length > 0) {
       console.log(`Bootstrapped controllers from .env: ${bootstrapSummary.imported.join(", ")}`);
     }

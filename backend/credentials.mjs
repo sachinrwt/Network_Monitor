@@ -24,7 +24,11 @@ function parseKeyMaterial(raw) {
 
 export class CredentialCipher {
   constructor({
-    secretKey = process.env.UNIFI_SECRET_KEY || process.env.CREDENTIAL_ENCRYPTION_KEY || "",
+    secretKey =
+      process.env.APP_ENCRYPTION_KEY ||
+      process.env.UNIFI_SECRET_KEY ||
+      process.env.CREDENTIAL_ENCRYPTION_KEY ||
+      "",
     keyFilePath = null,
     strict = String(process.env.STRICT_SECRET_KEY || "").toLowerCase() === "true",
   } = {}) {

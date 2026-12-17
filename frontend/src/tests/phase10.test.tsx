@@ -17,7 +17,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{loc.pathname + loc.search}</div>;
 }
 
-function renderPhase10App(initialEntries: string[] = ["/"], role: Role = "network_operator") {
+function renderPhase10App(initialEntries: string[] = ["/"], role: Role = "network_engineer") {
   const queryClient = createQueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
@@ -35,7 +35,7 @@ afterEach(() => {
 
 describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
   it("Dashboard Top Applications navigates to focused Application & Categories state and supports clearing", async () => {
-    renderPhase10App(["/"], "network_operator");
+    renderPhase10App(["/"], "network_engineer");
 
     await waitFor(
       () => {
@@ -65,7 +65,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
   });
 
   it("Dashboard Top Clients navigates using stable client_id and shows safe fallback for missing ID", async () => {
-    const view = renderPhase10App(["/"], "network_operator");
+    const view = renderPhase10App(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("link", { name: "Inspect client traffic for pacs-archive-01" })).toBeInTheDocument();
@@ -105,7 +105,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
       meta: { observed_at: new Date().toISOString(), stale: false, source: "test", from: new Date().toISOString(), to: new Date().toISOString(), next_cursor: null },
     });
 
-    renderPhase10App(["/traffic/clients/missing-client-xyz"], "network_operator");
+    renderPhase10App(["/traffic/clients/missing-client-xyz"], "network_engineer");
     await waitFor(() => {
       expect(
         screen.getByText(/Client not found or stale \(missing-client-xyz\)/i)
@@ -184,7 +184,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
       meta: { observed_at: new Date().toISOString(), stale: false, source: "test", from: new Date().toISOString(), to: new Date().toISOString(), next_cursor: null },
     });
 
-    const firstRender = renderPhase10App(["/inventory/devices/dev-udm"], "network_operator");
+    const firstRender = renderPhase10App(["/inventory/devices/dev-udm"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Core-UDM-Pro" })).toBeInTheDocument();
     });
@@ -204,7 +204,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
     firstRender.unmount();
 
     // Direct /ports bookmark route remains supported
-    renderPhase10App(["/inventory/devices/dev-udm/ports"], "network_operator");
+    renderPhase10App(["/inventory/devices/dev-udm/ports"], "network_engineer");
     await waitFor(() => {
       expect(screen.getByRole("tab", { name: "Ports" })).toHaveAttribute("aria-selected", "true");
     });
@@ -255,7 +255,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
       meta: { observed_at: new Date().toISOString(), stale: false, source: "test", from: new Date().toISOString(), to: new Date().toISOString(), next_cursor: null },
     });
 
-    renderPhase10App(["/network/clients"], "network_operator");
+    renderPhase10App(["/network/clients"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("link", { name: "Open traffic details for reception-pc" })).toBeInTheDocument();
@@ -272,7 +272,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
   });
 
   it("Traffic Overview removes WAN Upload & Download Trend while retaining WAN summary & AP uplinks", async () => {
-    renderPhase10App(["/traffic"], "network_operator");
+    renderPhase10App(["/traffic"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Traffic Overview" })).toBeInTheDocument();
@@ -327,7 +327,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
       meta: { observed_at: new Date().toISOString(), stale: false, source: "test", from: new Date().toISOString(), to: new Date().toISOString(), next_cursor: null },
     });
 
-    renderPhase10App(["/traffic/applications"], "network_operator");
+    renderPhase10App(["/traffic/applications"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByText("App-01")).toBeInTheDocument();
@@ -379,7 +379,7 @@ describe("Phase 10 Dashboard, Network, Traffic & Reports Workflows", () => {
     expect(formatReportColumnLabel({ key: "rx_bytes", label: "Download Bytes" })).toBe("Download (MB)");
     expect(formatReportColumnLabel({ key: "rx_bps", label: "Download (Bytes/s)" })).toBe("Download (Bytes/s)");
 
-    renderPhase10App(["/reports"], "network_operator");
+    renderPhase10App(["/reports"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByText("Download (MB)")).toBeInTheDocument();

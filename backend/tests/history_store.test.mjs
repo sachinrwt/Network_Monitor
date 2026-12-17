@@ -348,7 +348,7 @@ test("Historical API endpoints validate ranges, handle empty periods, and return
     },
     store,
   });
-  const handler = createRequestHandler({ store, collector });
+  const handler = createRequestHandler({ store, collector, allowLegacyHeaderAuthForTests: true });
   const srv = http.createServer(handler);
   await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
   const addr = srv.address();

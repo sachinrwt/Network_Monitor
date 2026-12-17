@@ -158,6 +158,7 @@ test("Phase 8 HTTP endpoints serve Security Posture, Protocols, DNS/TLS, Convers
       collector: { running: false, intervals: { wanSec: 15, metricsSec: 30, inventorySec: 300 }, getHealth: () => ({}) },
       flowSync,
       packetCapture: pcm,
+      allowLegacyHeaderAuthForTests: true,
       getLocalClient: () => ({ client: mockLocalClient, siteId: "default" }),
     });
     const srv = http.createServer(handler);

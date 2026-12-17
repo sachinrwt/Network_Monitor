@@ -127,6 +127,7 @@ test("Server HTTP handler serves ETag/304, Server-Timing, collector snapshots wi
     collector: fakeCollector,
     responseCache: cache,
     perfTracker: tracker,
+    allowLegacyHeaderAuthForTests: true,
     getClient: () => {
       liveCalls += 1;
       throw new Error("Should not hit live UniFi API when collector snapshot exists");

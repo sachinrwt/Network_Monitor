@@ -197,7 +197,7 @@ test("Phase 10.1 Overview Top Usage serves rankings, Other rollup, RBAC enforcem
     const collector = new ScheduledCollector({ getClient: () => { throw new Error("Unused"); }, store });
     const flowSync = new FlowSyncManager({ getLocalClient: () => { throw new Error("Unused"); }, store });
     const overviewTopUsage = new OverviewTopUsageService(store, { now: () => new Date(nowMs) });
-    const handler = createRequestHandler({ store, collector, flowSync, overviewTopUsage });
+    const handler = createRequestHandler({ store, collector, flowSync, overviewTopUsage, allowLegacyHeaderAuthForTests: true });
 
     const srv = http.createServer(handler);
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));

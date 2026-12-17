@@ -465,6 +465,7 @@ test("3-controller orchestrator + HTTP handler isolate overlapping upstream IDs,
     orchestrator,
     responseCache,
     allowPrivateControllerTests: true,
+    allowLegacyHeaderAuthForTests: true,
   });
   const { server, baseUrl } = await startTestServer(handler);
 

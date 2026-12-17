@@ -10,7 +10,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{loc.pathname + loc.search}</div>;
 }
 
-function renderTopUsage(initialEntries: string[] = ["/overview/top-usage"], role: Role = "investigator") {
+function renderTopUsage(initialEntries: string[] = ["/overview/top-usage"], role: Role = "network_engineer") {
   const queryClient = createQueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
@@ -24,7 +24,7 @@ function renderTopUsage(initialEntries: string[] = ["/overview/top-usage"], role
 
 describe("Phase 10.1 Overview: Top Applications & Users", () => {
   it("renders summary strip, Top 10 Applications, Top 10 Users, heatmap, and coverage for Investigator", async () => {
-    renderTopUsage(["/overview/top-usage"], "investigator");
+    renderTopUsage(["/overview/top-usage"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Top Applications & Users" })).toBeInTheDocument();
@@ -54,7 +54,7 @@ describe("Phase 10.1 Overview: Top Applications & Users", () => {
   });
 
   it("cross-filters Users by application, selects user panel, updates URL, and supports View as table toggle", async () => {
-    renderTopUsage(["/overview/top-usage"], "administrator");
+    renderTopUsage(["/overview/top-usage"], "admin");
 
     await waitFor(() => {
       expect(
@@ -104,7 +104,7 @@ describe("Phase 10.1 Overview: Top Applications & Users", () => {
   });
 
   it("displays Not collected state cleanly when branch site has unavailable flow metrics and rollup state on 30d", async () => {
-    renderTopUsage(["/overview/top-usage?range=30d"], "investigator");
+    renderTopUsage(["/overview/top-usage?range=30d"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByText("Hourly Rollups")).toBeInTheDocument();
@@ -120,7 +120,7 @@ describe("Phase 10.1 Overview: Top Applications & Users", () => {
   });
 
   it("links Dashboard Top Applications and Top Clients View all links directly to /overview/top-usage", async () => {
-    renderTopUsage(["/"], "investigator");
+    renderTopUsage(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getAllByRole("link", { name: "View all" }).length).toBeGreaterThanOrEqual(2);

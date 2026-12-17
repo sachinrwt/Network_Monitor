@@ -44,7 +44,8 @@ export function TopBar({
     managedDevicesError,
     isSwitchingDevice,
   } = useGlobalFilters();
-  const { user, can, setRole } = useAuth();
+  const { user, can, setRole, logout } = useAuth();
+  const isMocks = (import.meta.env.VITE_USE_MOCKS ?? "true") !== "false";
 
   const sitesQuery = useQuery({
     queryKey: ["sites", managedDeviceId],
@@ -233,18 +234,36 @@ export function TopBar({
           {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>
 
-        <select
-          aria-label="Active role"
-          value={user.role}
-          onChange={(e) => setRole(e.target.value as Role)}
-          className="rounded-md border border-[#D0D5DD] bg-white px-2 py-1 text-xs font-medium text-[#172B4D] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+        <Link
+          to="/account"
+          className="rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1 text-xs font-medium text-[#172B4D] hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+          title="Account & Security"
         >
-          {(Object.keys(ROLE_LABELS) as Role[]).map((r) => (
-            <option key={r} value={r}>
-              Role: {ROLE_LABELS[r]}
-            </option>
-          ))}
-        </select>
+          {user.name} · {ROLE_LABELS[user.role]}
+        </Link>
+
+        {isMocks ? (
+          <select
+            aria-label="Active role"
+            value={user.role}
+            onChange={(e) => setRole(e.target.value as Role)}
+            className="rounded-md border border-[#D0D5DD] bg-white px-2 py-1 text-xs font-medium text-[#172B4D] dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+          >
+            {(Object.keys(ROLE_LABELS) as Role[]).map((r) => (
+              <option key={r} value={r}>
+                Role: {ROLE_LABELS[r]}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void logout()}
+            className="rounded-md border border-[#D0D5DD] bg-white px-2.5 py-1 text-xs font-medium text-[#172B4D] hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+          >
+            Sign out
+          </button>
+        )}
       </div>
     </header>
   );

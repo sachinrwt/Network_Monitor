@@ -244,7 +244,7 @@ test("InventorySyncManager is idempotent, tracks AP/VLAN moves, and preserves ne
 
     // HTTP endpoints check
     const collector = new ScheduledCollector({ getClient: () => { throw new Error("Unused"); }, store });
-    const handler = createRequestHandler({ store, collector, inventorySync: sync });
+    const handler = createRequestHandler({ store, collector, inventorySync: sync, allowLegacyHeaderAuthForTests: true });
     const srv = http.createServer(handler);
     await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
     const base = `http://127.0.0.1:${srv.address().port}`;

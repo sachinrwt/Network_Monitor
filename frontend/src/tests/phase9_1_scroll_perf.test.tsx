@@ -11,7 +11,7 @@ function LocationProbe() {
   return <div data-testid="location-probe">{loc.pathname + loc.search}</div>;
 }
 
-function renderPhase91(initialEntries: string[] = ["/"], role: Role = "investigator") {
+function renderPhase91(initialEntries: string[] = ["/"], role: Role = "network_engineer") {
   const queryClient = createQueryClient();
   return render(
     <MemoryRouter initialEntries={initialEntries}>
@@ -25,7 +25,7 @@ function renderPhase91(initialEntries: string[] = ["/"], role: Role = "investiga
 
 describe("Phase 9.1 Scroll Isolation, Shell Focus, Route Splitting & Performance Diagnostics", () => {
   it("provides independent sidebar and main scroll regions and renders Performance Diagnostics", async () => {
-    const { container } = renderPhase91(["/diagnostics/performance"], "investigator");
+    const { container } = renderPhase91(["/diagnostics/performance"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Performance Diagnostics" })).toBeInTheDocument();
@@ -45,7 +45,7 @@ describe("Phase 9.1 Scroll Isolation, Shell Focus, Route Splitting & Performance
   });
 
   it("resets main scroll region on push navigation and focuses the new route heading", async () => {
-    const { container } = renderPhase91(["/"], "investigator");
+    const { container } = renderPhase91(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Network Overview" })).toBeInTheDocument();
@@ -67,7 +67,7 @@ describe("Phase 9.1 Scroll Isolation, Shell Focus, Route Splitting & Performance
   });
 
   it("renders unclipped fixed portal tooltips on collapsed sidebar hover", async () => {
-    renderPhase91(["/"], "investigator");
+    renderPhase91(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Network Overview" })).toBeInTheDocument();
@@ -83,7 +83,7 @@ describe("Phase 9.1 Scroll Isolation, Shell Focus, Route Splitting & Performance
   });
 
   it("traps keyboard focus in mobile navigation drawer and restores focus on close", async () => {
-    renderPhase91(["/"], "investigator");
+    renderPhase91(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: "Network Overview" })).toBeInTheDocument();
@@ -114,7 +114,7 @@ describe("Phase 9.1 Scroll Isolation, Shell Focus, Route Splitting & Performance
       vi.spyOn(apiClient, "getDashboardTopClients"),
     ];
 
-    renderPhase91(["/"], "investigator");
+    renderPhase91(["/"], "network_engineer");
 
     await waitFor(() => {
       expect(screen.getByText("WAN Throughput")).toBeInTheDocument();
