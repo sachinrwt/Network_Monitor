@@ -534,6 +534,19 @@ export function TopUsagePage() {
                               }}
                             />
                           </div>
+                          {a.top_sites &&
+                          a.top_sites.length > 0 &&
+                          /^(ssl\/tls|unknown \/ unclassified|http protocol over tls ssl|quic|tls)$/i.test(
+                            a.name
+                          ) ? (
+                            <div className="mt-1 truncate text-[11px] text-[#667085] dark:text-slate-400">
+                              Sites:{" "}
+                              {a.top_sites
+                                .slice(0, 4)
+                                .map((s) => `${s.site} (${formatBytesToMb(s.bytes_total)})`)
+                                .join(" · ")}
+                            </div>
+                          ) : null}
                         </button>
                       );
                     })}

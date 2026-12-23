@@ -258,7 +258,7 @@ export class OverviewTopUsageService {
 
     const records =
       resolution === "flow"
-        ? this.loadRawRecords({ from, to, flowSiteId, controllerId, includeDestinations: false })
+        ? this.loadRawRecords({ from, to, flowSiteId, controllerId, includeDestinations: true })
         : this.loadRollupRecords({ from, to, flowSiteId, controllerId });
 
     // Discover available VLAN/network options from observed records
@@ -350,6 +350,8 @@ export class OverviewTopUsageService {
             flows: 0,
             blocked_flows: 0,
             clientSet: new Set(),
+            siteMap: new Map(),
+            ipMap: new Map(),
             bucketRx: new Array(bucketCount).fill(0),
             bucketTx: new Array(bucketCount).fill(0),
           };
@@ -360,6 +362,13 @@ export class OverviewTopUsageService {
         a.flows += flowsCount;
         a.blocked_flows += isBlocked;
         if (clientKey) a.clientSet.add(clientKey);
+        const siteDomain = r.dst_domain ? String(r.dst_domain).trim() : null;
+        if (siteDomain) {
+          a.siteMap.set(siteDomain, (a.siteMap.get(siteDomain) ?? 0) + rxVal + txVal);
+        } else if (r.dst_ip) {
+          const ipStr = String(r.dst_ip).trim();
+          if (ipStr) a.ipMap.set(ipStr, (a.ipMap.get(ipStr) ?? 0) + rxVal + txVal);
+        }
         for (const b of attr.buckets) {
           a.bucketRx[b.idx] += b.rx;
           a.bucketTx[b.idx] += b.tx;
@@ -430,6 +439,19 @@ export class OverviewTopUsageService {
 
     const applications = topAppsRaw.map((a) => {
       const mVal = getMetricBytes(a.bytes_rx, a.bytes_tx, cleanMetric);
+      const totalAppBytes = a.bytes_rx + a.bytes_tx;
+      const siteEntries =
+        a.siteMap.size > 0
+          ? [...a.siteMap.entries()]
+          : [...a.ipMap.entries()];
+      const top_sites = siteEntries
+        .sort((x, y) => y[1] - x[1])
+        .slice(0, 5)
+        .map(([site, bytes]) => ({
+          site,
+          bytes_total: bytes,
+          share_pct: totalAppBytes > 0 ? Number(((bytes / totalAppBytes) * 100).toFixed(1)) : 0,
+        }));
       return {
         app_id: a.app_id,
         name: a.name,
@@ -440,6 +462,7 @@ export class OverviewTopUsageService {
         flows: a.flows,
         blocked_flows: a.blocked_flows,
         clients: a.clientSet.size,
+        top_sites,
       };
     });
 

@@ -605,14 +605,30 @@ export class PublicDisplayService {
       const applications = (usage.applications || []).slice(0, 10).map((app, index) => {
         const rx = Number(app.bytes_rx ?? 0);
         const tx = Number(app.bytes_tx ?? 0);
+        const appName = String(app.name || "Unknown / Unclassified");
+        const isGenericBucket = /^(ssl\/tls|unknown \/ unclassified|http protocol over tls ssl|quic|tls)$/i.test(
+          appName
+        );
+        const topSites =
+          isGenericBucket && Array.isArray(app.top_sites)
+            ? app.top_sites
+                .filter((s) => s?.site && !/^\d{1,3}(\.\d{1,3}){3}$/.test(String(s.site)))
+                .slice(0, 4)
+                .map((s) => ({
+                  site: String(s.site),
+                  bytes_total: Number(s.bytes_total ?? 0),
+                  share_pct: Number(s.share_pct ?? 0),
+                }))
+            : [];
         return {
           rank: index + 1,
-          name: String(app.name || "Unknown / Unclassified"),
+          name: appName,
           category: String(app.category || "Uncategorized"),
           bytes_rx: rx,
           bytes_tx: tx,
           bytes_total: rx + tx,
           share_pct: Number(app.share_pct ?? 0),
+          top_sites: topSites,
         };
       });
 

@@ -397,7 +397,7 @@ test("Public display exposure controls, security headers, method/param guards, a
     );
     assert.deepEqual(
       Object.keys(sumJson.applications[0]).sort(),
-      ["bytes_rx", "bytes_total", "bytes_tx", "category", "name", "rank", "share_pct"].sort()
+      ["bytes_rx", "bytes_total", "bytes_tx", "category", "name", "rank", "share_pct", "top_sites"].sort()
     );
     assert.deepEqual(
       Object.keys(sumJson.users[0]).sort(),

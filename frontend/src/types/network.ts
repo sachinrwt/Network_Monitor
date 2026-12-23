@@ -1214,6 +1214,11 @@ export interface OverviewTopUsageApp {
   flows: number;
   blocked_flows: number;
   clients: number;
+  top_sites?: Array<{
+    site: string;
+    bytes_total: number;
+    share_pct: number;
+  }>;
 }
 
 export interface OverviewTopUsageUser {

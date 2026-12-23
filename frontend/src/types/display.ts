@@ -40,6 +40,12 @@ export interface PublicDisplayAccessPointsResponse {
   generated_at: string;
 }
 
+export interface PublicDisplayTopSite {
+  site: string;
+  bytes_total: number;
+  share_pct: number;
+}
+
 export interface PublicDisplayAppRow {
   rank: number;
   name: string;
@@ -48,6 +54,7 @@ export interface PublicDisplayAppRow {
   bytes_tx: number;
   bytes_total: number;
   share_pct: number;
+  top_sites?: PublicDisplayTopSite[];
 }
 
 export interface PublicDisplayUserRow {

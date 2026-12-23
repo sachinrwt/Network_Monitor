@@ -657,10 +657,44 @@ export function PublicDisplayPage() {
     };
   }, []);
 
-  // Fullscreen change listener & idle cursor auto-hide after 5s
+  // Fullscreen change listener, auto-enter fullscreen on open/first interaction, & idle cursor auto-hide
   useEffect(() => {
-    const syncFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    const syncFs = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (active) setFullscreenHint(null);
+    };
     document.addEventListener("fullscreenchange", syncFs);
+
+    let cleanupInteraction: (() => void) | null = null;
+    const tryAutoFullscreen = async () => {
+      if (document.fullscreenElement) return true;
+      if (typeof document.documentElement?.requestFullscreen !== "function") return false;
+      try {
+        await document.documentElement.requestFullscreen();
+        setFullscreenHint(null);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    void tryAutoFullscreen().then((entered) => {
+      if (entered || document.fullscreenElement) return;
+      if (typeof document.documentElement?.requestFullscreen !== "function") return;
+      setFullscreenHint("Click anywhere or press F11 for full-screen display.");
+      const onFirstInteraction = () => {
+        cleanupInteraction?.();
+        cleanupInteraction = null;
+        void tryAutoFullscreen();
+      };
+      window.addEventListener("pointerdown", onFirstInteraction, { once: true });
+      window.addEventListener("keydown", onFirstInteraction, { once: true });
+      cleanupInteraction = () => {
+        window.removeEventListener("pointerdown", onFirstInteraction);
+        window.removeEventListener("keydown", onFirstInteraction);
+      };
+    });
 
     let idleTimer: number | null = null;
     const resetIdle = () => {
@@ -673,6 +707,7 @@ export function PublicDisplayPage() {
     window.addEventListener("touchstart", resetIdle, { passive: true });
     return () => {
       document.removeEventListener("fullscreenchange", syncFs);
+      cleanupInteraction?.();
       window.removeEventListener("mousemove", resetIdle);
       window.removeEventListener("touchstart", resetIdle);
       if (idleTimer !== null) window.clearTimeout(idleTimer);
@@ -1190,9 +1225,13 @@ export function PublicDisplayPage() {
               </div>
             ) : null}
             {fullscreenHint ? (
-              <div className={`rounded-lg border px-3 py-1.5 text-xs ${panelClass} ${mutedTextClass}`}>
+              <button
+                type="button"
+                onClick={() => void handleToggleFullscreen()}
+                className={`rounded-lg border px-3 py-1.5 text-xs font-medium hover:opacity-90 ${panelClass} ${mutedTextClass}`}
+              >
                 {fullscreenHint}
-              </div>
+              </button>
             ) : null}
           </div>
         ) : null}
@@ -1385,6 +1424,24 @@ export function PublicDisplayPage() {
                           {formatPanelValue(app.bytes_tx, appUnit)}
                         </span>
                       </div>
+                      {app.top_sites &&
+                      app.top_sites.length > 0 &&
+                      /^(ssl\/tls|unknown \/ unclassified|http protocol over tls ssl|quic|tls)$/i.test(
+                        app.name
+                      ) ? (
+                        <div
+                          className={`pl-7 text-[clamp(0.65rem,0.74vw,0.92rem)] leading-snug break-words ${mutedTextClass}`}
+                          title={app.top_sites
+                            .map((s) => `${s.site} (${formatPanelValue(s.bytes_total, appUnit)})`)
+                            .join(" · ")}
+                        >
+                          <span className="font-medium">Sites:</span>{" "}
+                          {app.top_sites
+                            .slice(0, 3)
+                            .map((s) => `${s.site} (${formatPanelValue(s.bytes_total, appUnit)})`)
+                            .join(" · ")}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
